@@ -174,10 +174,10 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
                 tx
             });
             ui.image((logo.id(), Vec2::splat(20.0)));
-            ui.vertical(|ui| {
-                ui.add_space(4.0);
-                ui.label(heading("BTShareX", 17.0).color(tk.text));
-            });
+            // wordmark centred on the icon's vertical centre
+            let g = ui.painter().layout_no_wrap("BTShareX".into(), egui::FontId::new(17.0, theme::serif()), tk.text);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 4.0, 20.0), egui::Sense::hover());
+            ui.painter().galley(egui::pos2(r.min.x + 4.0, r.center().y - g.size().y / 2.0 + 3.0), g, tk.text);
             ui.add_space(14.0);
             ui.spacing_mut().item_spacing.x = 0.0;
             for (p, label) in [(Page::Captures, t("Captures")), (Page::Hotkeys, t("Hotkeys")), (Page::Settings, t("Settings"))] {

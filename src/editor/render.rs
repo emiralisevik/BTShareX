@@ -549,10 +549,26 @@ fn draw_shape(pm: &mut Pixmap, s: &Shape, t_ms: u32, _img: &RgbaImage) {
             }
         }
         ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Freehand | ShapeKind::FreehandArrow => {
-            if let Some(p) = polyline(&s.points) {
-                stroke_with_shadow(pm, &p, st, st.stroke);
-            }
             let arrow = matches!(s.kind, ShapeKind::Arrow | ShapeKind::FreehandArrow);
+            let heads_kind = if s.kind.is_freehand() { ArrowHeads::End } else { st.arrow_heads };
+            // end the shaft inside the head so the line and the tip read as one shape
+            let mut shaft = s.points.clone();
+            if arrow && !s.kind.is_freehand() && shaft.len() == 2 {
+                let (a, b) = (shaft[0], shaft[1]);
+                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let size = (st.width * 3.0 + 8.0).min(len * 0.9).max(6.0);
+                if len > size {
+                    let (ux, uy) = ((b[0] - a[0]) / len, (b[1] - a[1]) / len);
+                    let cut = size * 0.7;
+                    if matches!(heads_kind, ArrowHeads::End | ArrowHeads::Both) {
+                        shaft[1] = [b[0] - ux * cut, b[1] - uy * cut];
+                    }
+                    if matches!(heads_kind, ArrowHeads::Start | ArrowHeads::Both) {
+                        shaft[0] = [a[0] + ux * cut, a[1] + uy * cut];
+                    }
+                }
+            }
+            let mut head_paths: Vec<Path> = Vec::new();
             if arrow && s.points.len() >= 2 {
                 let n = s.points.len();
                 // use a point a bit back along freehand paths for a stable direction
@@ -567,19 +583,24 @@ fn draw_shape(pm: &mut Pixmap, s: &Shape, t_ms: u32, _img: &RgbaImage) {
                         (prev, tip)
                     }
                 };
-                let heads = if s.kind.is_freehand() { ArrowHeads::End } else { st.arrow_heads };
-                if matches!(heads, ArrowHeads::End | ArrowHeads::Both) {
+                if matches!(heads_kind, ArrowHeads::End | ArrowHeads::Both) {
                     let (a, b) = back(true);
-                    if let Some(h) = arrow_head(a, b, st.width) {
-                        fill_with_shadow(pm, &h, st.stroke, st.shadow);
-                    }
+                    head_paths.extend(arrow_head(a, b, st.width));
                 }
-                if matches!(heads, ArrowHeads::Start | ArrowHeads::Both) {
+                if matches!(heads_kind, ArrowHeads::Start | ArrowHeads::Both) {
                     let (a, b) = back(false);
-                    if let Some(h) = arrow_head(a, b, st.width) {
-                        fill_with_shadow(pm, &h, st.stroke, st.shadow);
-                    }
+                    head_paths.extend(arrow_head(a, b, st.width));
                 }
+            }
+            // shadows first, then the shaft, then solid heads on top: one connected arrow
+            for h in &head_paths {
+                fill_with_shadow(pm, h, st.stroke, st.shadow);
+            }
+            if let Some(p) = polyline(&shaft) {
+                stroke_with_shadow(pm, &p, st, st.stroke);
+            }
+            for h in &head_paths {
+                fill_with_shadow(pm, h, st.stroke, false);
             }
         }
         ShapeKind::Text { text } => {

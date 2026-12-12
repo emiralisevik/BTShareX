@@ -242,8 +242,10 @@ impl Overlay {
     fn style(&self) -> Style {
         let c = COLORS[self.color];
         let dark = c[0] as u32 + c[1] as u32 + c[2] as u32 > 380;
+        // text: fill uses the picked colour, outline is black for light colours, white for dark ones
+        let outline = if dark { [0, 0, 0, 255] } else { [255, 255, 255, 255] };
         Style {
-            stroke: c,
+            stroke: if self.tool == DrawTool::Text { outline } else { c },
             fill: [0, 0, 0, 0],
             width: SIZES[self.size],
             shadow: true,

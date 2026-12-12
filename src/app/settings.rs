@@ -181,6 +181,9 @@ pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(10.0);
+        let body = Vec2::new(ui.available_width(), ui.available_height());
+        // the page row is horizontal: give the body its own top-down layout so rows stack
+        ui.allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
         egui::ScrollArea::vertical().id_salt("settings_body").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(680.0) - 12.0);
             let title = match app.settings_state.section {
@@ -204,6 +207,7 @@ pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) {
                 Section::Advanced => advanced(app, ui),
                 Section::About => super::pages::about(ui),
             }
+        });
         });
     });
     if serde_json::to_string(&app.cfg).unwrap_or_default() != before {
