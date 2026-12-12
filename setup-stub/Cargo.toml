@@ -1,0 +1,27 @@
+[package]
+name = "btsharex-setup"
+version = "1.0.0"
+edition = "2021"
+description = "BTShareX installer stub: unpacks the embedded BTShareX.exe and starts its setup wizard."
+license = "GPL-3.0-or-later"
+build = "build.rs"
+
+# standalone: not part of the main crate's build
+[workspace]
+
+[[bin]]
+name = "BTShareX-Setup"
+path = "main.rs"
+
+[dependencies]
+lzma-rs = "0.3"
+
+[build-dependencies]
+png = "0.17"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,5 @@
+/target
+/setup-stub/target
+/dist
+*.pdb
+BTShareX-Data/
