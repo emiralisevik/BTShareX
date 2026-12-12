@@ -703,3 +703,34 @@ pub fn recycle(p: &Path) -> Result<(), String> {
         Err(format!("Could not move to the Recycle Bin (code {r})"))
     }
 }
+
+/// Maps a file read-only into memory for the life of the process.
+pub fn map_file_readonly(path: &Path) -> Option<(*const u8, usize)> {
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING};
+    use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
+    let len = std::fs::metadata(path).ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let file = CreateFileW(PCWSTR(wide.as_ptr()), FILE_GENERIC_READ.0, FILE_SHARE_READ, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None).ok()?;
+        let map = CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null());
+        let _ = windows::Win32::Foundation::CloseHandle(file);
+        let map = map.ok()?;
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        let _ = windows::Win32::Foundation::CloseHandle(map);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some((view.Value as *const u8, len))
+    }
+}
+
+/// Hands pages the process isn't using back to Windows (they're reloaded on demand).
+pub fn trim_memory() {
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+}

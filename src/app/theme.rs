@@ -176,9 +176,22 @@ pub fn apply(ctx: &egui::Context, cfg: &Config) {
     ctx.set_zoom_factor(cfg.ui.scale.clamp(0.6, 2.5));
 }
 
-fn read_font(file: &str) -> Option<Vec<u8>> {
+/// Maps a Windows font file read-only. The pages are file-backed and shared with every other
+/// app using the font, so they don't count as BTShareX's own memory. Mapped once per file.
+fn read_font(file: &str) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static MAPS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
     let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
-    std::fs::read(dir.join(file)).ok()
+    let path = dir.join(file);
+    let mut maps = MAPS.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
+    if let Some(&ptr) = maps.get(file) {
+        let len = std::fs::metadata(&path).ok()?.len() as usize;
+        return Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) });
+    }
+    let (ptr, len) = crate::platform::map_file_readonly(&path)?;
+    maps.insert(file.to_string(), ptr as usize);
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// Installs Windows' own fonts (plus script fonts for the chosen language).
@@ -187,7 +200,7 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str) {
     let mut add = |name: &str, files: &[(&str, u32)], fams: &[FontFamily], first: bool| {
         for (f, idx) in files {
             if let Some(data) = read_font(f) {
-                let mut fd = egui::FontData::from_owned(data);
+                let mut fd = egui::FontData::from_static(data);
                 fd.index = *idx;
                 fonts.font_data.insert(name.to_string(), std::sync::Arc::new(fd));
                 for fam in fams {
@@ -215,7 +228,7 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str) {
     // serif headings: Sitka, falling back to the UI chain
     let mut serif_list = Vec::new();
     if let Some(data) = read_font("SitkaVF.ttf").or_else(|| read_font("Sitka.ttc")).or_else(|| read_font("georgia.ttf")) {
-        fonts.font_data.insert("serif".into(), std::sync::Arc::new(egui::FontData::from_owned(data)));
+        fonts.font_data.insert("serif".into(), std::sync::Arc::new(egui::FontData::from_static(data)));
         serif_list.push("serif".to_string());
     }
     serif_list.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());

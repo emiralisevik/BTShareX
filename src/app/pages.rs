@@ -95,6 +95,17 @@ impl Default for PagesState {
 
 impl PagesState {
     /// Thumbnails decode on a background thread so scrolling never stutters.
+    /// Frees everything that is only needed while the window is visible.
+    pub fn release_memory(&mut self) {
+        self.thumb_tex.clear();
+        self.thumbs.lock().clear();
+        self.pending.clear();
+        self.donate = None;
+        self.donate_tex = None;
+        self.lightbox = None;
+        self.history = None;
+    }
+
     fn thumb(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
         if let Some(t) = self.thumb_tex.get(path) {
             return Some(t.clone());

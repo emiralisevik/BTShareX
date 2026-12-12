@@ -1,6 +1,6 @@
 [package]
 name = "btsharex"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 description = "BTShareX (Better ShareX) - a fast, minimal screen capture, recording and sharing tool. Rust rewrite based on ShareX."
 license = "GPL-3.0-or-later"

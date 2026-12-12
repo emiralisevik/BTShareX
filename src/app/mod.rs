@@ -177,6 +177,9 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = unbounded();
         let ui = UiHandle { tx: tx.clone(), ctx: ctx.clone(), cancels: Arc::new(Mutex::new(HashMap::new())) };
+        crate::update::cleanup();
+        crate::update::AUTO.store(cfg.general.auto_update, std::sync::atomic::Ordering::Relaxed);
+        crate::update::spawn(ui.clone(), || crate::update::AUTO.load(std::sync::atomic::Ordering::Relaxed));
         theme::apply(&ctx, &cfg);
         let lang = crate::i18n::set_language(&cfg.ui_language());
         theme::install_fonts(&ctx, lang);
@@ -344,6 +347,12 @@ impl App {
         let vs = platform::virtual_screen();
         platform::set_window_rect(self.root_hwnd, Rect::new(vs.x - 8000, vs.y - 8000, 320, 240), false, true);
         self.parked = true;
+        // nothing on screen: free thumbnails and previews, then give idle pages back to Windows
+        self.pages_state.release_memory();
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            platform::trim_memory();
+        });
         ctx.request_repaint();
     }
 

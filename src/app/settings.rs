@@ -243,6 +243,11 @@ fn general(app: &mut App, ui: &mut egui::Ui) {
     row(ui, t("Keep running when closed"), t("The close button hides to the tray"), |ui| {
         toggle(ui, &mut app.cfg.general.close_to_tray);
     });
+    row(ui, t("Update automatically"), t("New versions from GitHub install in the background"), |ui| {
+        if toggle(ui, &mut app.cfg.general.auto_update) {
+            crate::update::AUTO.store(app.cfg.general.auto_update, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     row(ui, t("Notifications"), "", |ui| {
         toggle(ui, &mut app.cfg.general.show_toast);
     });

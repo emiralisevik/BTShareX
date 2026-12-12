@@ -54,3 +54,10 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# auto-update payload: the plain exe, gzip-compressed (read by src/update.rs)
+import gzip as _gzip, os as _os, shutil as _shutil
+_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+with open(_os.path.join(_root, "target", "release", "BTShareX.exe"), "rb") as _src, _gzip.open(_os.path.join(_root, "dist", "BTShareX.exe.gz"), "wb", compresslevel=9) as _dst:
+    _shutil.copyfileobj(_src, _dst)
+print(_os.path.join(_root, "dist", "BTShareX.exe.gz") + ": %.2f MB" % (_os.path.getsize(_os.path.join(_root, "dist", "BTShareX.exe.gz")) / 1048576))

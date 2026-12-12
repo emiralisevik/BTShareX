@@ -5,6 +5,7 @@
 //! additional attribution term (see LICENSE).
 
 mod app;
+mod update;
 mod audio;
 mod capture;
 mod codec;
@@ -106,6 +107,7 @@ fn main() {
     let first = match forced.as_deref() {
         Some("glow") | Some("opengl") => eframe::Renderer::Glow,
         Some(_) => eframe::Renderer::Wgpu,
+        // Vulkan by default: OpenGL can present a blank window on hybrid-GPU laptops
         None if cfg.ui.renderer == config::Renderer::Glow => eframe::Renderer::Glow,
         None => eframe::Renderer::Wgpu,
     };

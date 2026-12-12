@@ -469,6 +469,8 @@ pub struct GeneralSettings {
     pub ffmpeg_path: String,
     pub proxy: String,
     pub first_run_done: bool,
+    /// download new releases from GitHub automatically
+    pub auto_update: bool,
     pub show_actions_toolbar: bool,
     pub actions_toolbar_items: Vec<Action>,
 }
@@ -502,6 +504,7 @@ impl Default for GeneralSettings {
             ffmpeg_path: String::new(),
             proxy: String::new(),
             first_run_done: false,
+            auto_update: true,
             show_actions_toolbar: false,
             actions_toolbar_items: vec![Action::RectangleRegion, Action::PrintScreen, Action::ScreenRecorder, Action::ScreenRecorderGIF, Action::ScreenColorPicker, Action::OCR, Action::ClipboardUpload],
         }
