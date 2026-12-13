@@ -457,6 +457,10 @@ pub struct Reader {
 
 impl Reader {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_pixel_limit(path, usize::MAX)
+    }
+
+    pub fn open_with_pixel_limit(path: &Path, max_pixels: usize) -> io::Result<Self> {
         let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
         let mut hdr = [0u8; 19];
         file.read_exact(&mut hdr)?;
@@ -469,6 +473,10 @@ impl Reader {
         let ntracks = hdr[18] as usize;
         if width == 0 || height == 0 || width > 32768 || height > 32768 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad BTV dimensions"));
+        }
+        let pixels = width as usize * height as usize;
+        if pixels > max_pixels {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "BTV dimensions exceed the preview limit"));
         }
         let mut audio = Vec::new();
         for _ in 0..ntracks {
@@ -507,8 +515,7 @@ impl Reader {
             }
             offset += 5 + len as u64;
         }
-        let pixels = width as usize * height as usize * 4;
-        Ok(Reader { file, header: Header { width, height, fps_hint: fps }, audio, frames, audio_chunks, buf: vec![0; pixels], pos: None })
+        Ok(Reader { file, header: Header { width, height, fps_hint: fps }, audio, frames, audio_chunks, buf: vec![0; pixels * 4], pos: None })
     }
 
     pub fn duration_us(&self) -> u64 {

@@ -34,6 +34,9 @@ impl HistoryItem {
     pub fn is_image(&self) -> bool {
         self.kind == "Image" || crate::codec::is_image_ext(std::path::Path::new(&self.file_name).extension().and_then(|e| e.to_str()).unwrap_or(""))
     }
+    pub fn is_video(&self) -> bool {
+        self.kind == "Video" || crate::codec::is_video_ext(std::path::Path::new(&self.file_name).extension().and_then(|e| e.to_str()).unwrap_or(""))
+    }
     pub fn best_url(&self) -> &str {
         if !self.short_url.is_empty() {
             &self.short_url

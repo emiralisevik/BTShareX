@@ -11,7 +11,7 @@ use egui::{RichText, Vec2};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Section {
     #[default]
     General,
@@ -19,6 +19,7 @@ pub enum Section {
     Recording,
     Uploads,
     Advanced,
+    Debug,
     About,
 }
 
@@ -27,6 +28,8 @@ pub struct SettingsState {
     pub section: Section,
     pub language_changed: Option<String>,
     pub sticker_progress: Option<(f32, String)>,
+    pub developer_warning: bool,
+    debug: Option<Box<super::debug::DebugState>>,
     sticker_busy: Option<Arc<AtomicBool>>,
     sticker_list: Option<Vec<String>>,
     ffmpeg_progress: Option<Arc<parking_lot::Mutex<(f32, String)>>>,
@@ -163,12 +166,26 @@ fn folder_picker(ui: &mut egui::Ui, v: &mut String, placeholder: &str) {
 
 pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) {
     let tk = tokens(ui.ctx());
-    let before = serde_json::to_string(&app.cfg).unwrap_or_default();
+    if app.settings_state.section == Section::Debug && !app.cfg.ui.developer_options {
+        app.settings_state.section = Section::General;
+        app.settings_state.debug = None;
+    }
     ui.horizontal_top(|ui| {
         // section index
         ui.vertical(|ui| {
             ui.set_width(124.0);
-            for (s, label) in [(Section::General, t("General")), (Section::Capture, t("Capture")), (Section::Recording, t("Recording")), (Section::Uploads, t("Uploads")), (Section::Advanced, t("Advanced")), (Section::About, t("About"))] {
+            for (s, label) in [
+                (Section::General, t("General")),
+                (Section::Capture, t("Capture")),
+                (Section::Recording, t("Recording")),
+                (Section::Uploads, t("Uploads")),
+                (Section::Advanced, t("Advanced")),
+                (Section::Debug, t("Debug")),
+                (Section::About, t("About")),
+            ] {
+                if s == Section::Debug && !app.cfg.ui.developer_options {
+                    continue;
+                }
                 let on = app.settings_state.section == s;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(118.0, 30.0), egui::Sense::click());
                 if on {
@@ -182,36 +199,102 @@ pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add_space(10.0);
         let body = Vec2::new(ui.available_width(), ui.available_height());
+        let section = app.settings_state.section;
         // the page row is horizontal: give the body its own top-down layout so rows stack
         ui.allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
-        egui::ScrollArea::vertical().id_salt("settings_body").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("settings_body", section)).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(680.0) - 12.0);
-            let title = match app.settings_state.section {
+            let title = match section {
                 Section::General => t("General"),
                 Section::Capture => t("Capture"),
                 Section::Recording => t("Recording"),
                 Section::Uploads => t("Uploads"),
                 Section::Advanced => t("Advanced"),
+                Section::Debug => t("Debug"),
                 Section::About => t("About"),
             };
-            if app.settings_state.section != Section::About {
+            if section != Section::About {
                 ui.label(heading(title, 24.0).color(tk.text));
                 ui.add_space(8.0);
                 theme::divider(ui);
             }
-            match app.settings_state.section {
+            let before = (section != Section::Debug).then(|| serde_json::to_string(&app.cfg).unwrap_or_default());
+            match section {
                 Section::General => general(app, ui),
                 Section::Capture => capture(app, ui),
                 Section::Recording => recording(app, ui),
                 Section::Uploads => uploads(app, ui),
                 Section::Advanced => advanced(app, ui),
                 Section::About => super::pages::about(ui),
+                Section::Debug => {
+                    let mut debug = app.settings_state.debug.take().unwrap_or_default();
+                    if super::debug::show(app, ui, &mut debug) {
+                        debug.reset_live(ui.ctx(), &app.cfg);
+                        app.cfg.ui.developer_options = false;
+                        app.settings_state.section = Section::General;
+                        app.mark_dirty();
+                        ui.ctx().request_repaint();
+                    } else {
+                        app.settings_state.debug = Some(debug);
+                    }
+                }
+            }
+            if let Some(before) = before {
+                if serde_json::to_string(&app.cfg).unwrap_or_default() != before {
+                    app.mark_dirty();
+                }
             }
         });
         });
     });
-    if serde_json::to_string(&app.cfg).unwrap_or_default() != before {
+}
+
+pub fn draw_debug_hud(app: &mut App, ctx: &egui::Context) {
+    if app.cfg.ui.developer_options {
+        if let Some(debug) = app.settings_state.debug.as_deref_mut() {
+            super::debug::draw_hud(ctx, debug);
+        }
+    }
+}
+
+pub fn open_developer_options(app: &mut App, ctx: &egui::Context) {
+    if app.cfg.ui.developer_options {
+        app.page = super::pages::Page::Settings;
+        app.settings_state.section = Section::Debug;
+    } else {
+        app.settings_state.developer_warning = true;
+    }
+    ctx.request_repaint();
+}
+
+pub fn show_developer_warning(app: &mut App, ctx: &egui::Context) {
+    if !app.settings_state.developer_warning {
+        return;
+    }
+
+    let response = egui::Modal::new(egui::Id::new("developer_options_warning")).show(ctx, |ui| {
+        let tk = tokens(ctx);
+        ui.set_max_width((ctx.screen_rect().width() - 48.0).clamp(160.0, 360.0));
+        ui.label(heading(t("Enable developer options?"), 22.0).color(tk.text));
+        ui.add_space(6.0);
+        ui.label(t("Developer options include experimental controls and can replace the installed version. Older versions may handle your settings differently."));
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let cancel = ui.button(t("Cancel")).clicked();
+            let enable = theme::primary(ui, t("Enable developer options")).clicked();
+            (cancel, enable)
+        }).inner
+    });
+
+    let (cancel, enable) = response.inner;
+    if enable {
+        app.settings_state.developer_warning = false;
+        app.cfg.ui.developer_options = true;
         app.mark_dirty();
+        open_developer_options(app, ctx);
+    } else if cancel || response.should_close() {
+        app.settings_state.developer_warning = false;
+        ctx.request_repaint();
     }
 }
 

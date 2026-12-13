@@ -91,8 +91,6 @@ fn main() {
     if start_hidden {
         // start off-screen and out of the taskbar: no flash when launched to the tray
         vb = vb.with_position([-12000.0, -12000.0]).with_inner_size([600.0, 420.0]).with_taskbar(false);
-    } else if let Some(p) = cfg.ui.window_pos {
-        vb = vb.with_position(p);
     }
     // Vulkan through wgpu by default; integrated GPU first so
     // laptops don't wake the discrete GPU. OpenGL is an automatic fallback.

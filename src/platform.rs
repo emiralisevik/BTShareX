@@ -177,6 +177,24 @@ pub fn process_path(pid: u32) -> Option<PathBuf> {
 }
 
 /// Visible window bounds without the invisible resize borders (DWM extended frame).
+/// Use the same outer bounds as SetWindowPos, including invisible resize borders.
+pub fn outer_window_rect(h: isize) -> Rect {
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd(h), &mut r);
+        Rect::from_win(r)
+    }
+}
+
+/// Convert the saved client size into the normal decorated window size at the target DPI.
+pub fn main_window_frame(scale: f32) -> (i32, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, (96.0 * scale).round() as u32);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
 pub fn window_rect(h: isize) -> Rect {
     unsafe {
         let mut r = RECT::default();

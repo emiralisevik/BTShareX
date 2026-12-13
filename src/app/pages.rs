@@ -3,6 +3,7 @@
 
 use super::icons::{self, Ic};
 use super::theme::{self, heading, tokens};
+use super::video_preview::{Audio as PreviewAudio, Command as VideoCommand, VideoPreview};
 use super::{tasks, App, TaskStatus};
 use crate::config::{Action, Hotkey, Workflow};
 use crate::history::HistoryItem;
@@ -68,18 +69,25 @@ enum ThumbnailState {
 }
 
 struct ThumbnailLoader {
-    requests: crossbeam_channel::Sender<String>,
+    requests: crossbeam_channel::Sender<(String, bool)>,
     results: crossbeam_channel::Receiver<(String, Option<image::RgbaImage>)>,
 }
 
 impl ThumbnailLoader {
     fn start(ctx: &egui::Context) -> Option<Self> {
-        let (requests, jobs) = crossbeam_channel::bounded::<String>(8);
+        let (requests, jobs) = crossbeam_channel::bounded::<(String, bool)>(8);
         let (done, results) = crossbeam_channel::bounded(8);
         let ctx = ctx.clone();
         std::thread::Builder::new().name("thumbs".into()).spawn(move || {
-            for path in jobs {
-                let img = crate::codec::load_image(std::path::Path::new(&path)).ok().map(|img| tasks::make_thumb(&img, 160));
+            // Keep a small compressed second tier for revisits after GPU texture eviction.
+            let mut previews = std::collections::VecDeque::new();
+            for (path, video) in jobs {
+                let file = std::path::Path::new(&path);
+                let img = if video {
+                    video_thumbnail(file, &mut previews)
+                } else {
+                    crate::codec::load_image(file).ok().map(|img| tasks::make_thumb(&img, 160))
+                };
                 if done.send((path, img)).is_err() {
                     break;
                 }
@@ -90,15 +98,43 @@ impl ThumbnailLoader {
     }
 }
 
+struct VideoThumbnail {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    bytes: Vec<u8>,
+}
+
+fn video_thumbnail(path: &std::path::Path, cache: &mut std::collections::VecDeque<VideoThumbnail>) -> Option<image::RgbaImage> {
+    let modified = path.metadata().ok().and_then(|meta| meta.modified().ok());
+    if let Some(entry) = cache.iter().find(|entry| entry.path == path && Some(entry.modified) == modified) {
+        return crate::codec::bti::decode(&entry.bytes).ok();
+    }
+    let image = super::video_preview::first_frame(path)?;
+    if let Some(modified) = modified {
+        if cache.len() >= 128 {
+            cache.pop_front();
+        }
+        cache.push_back(VideoThumbnail { path: path.into(), modified, bytes: crate::codec::bti::encode(&image) });
+    }
+    Some(image)
+}
+
 /// Gallery preview: the capture zooms from its row to the middle of the window.
 pub struct Lightbox {
     item: HistoryItem,
     from: egui::Rect,
     opened: Instant,
     closing: Option<Instant>,
-    thumb: Option<egui::TextureHandle>,
-    full: Arc<Mutex<Option<image::RgbaImage>>>,
-    tex: Option<egui::TextureHandle>,
+    media: LightboxMedia,
+}
+
+enum LightboxMedia {
+    Image {
+        thumb: Option<egui::TextureHandle>,
+        full: Arc<Mutex<Option<image::RgbaImage>>>,
+        tex: Option<egui::TextureHandle>,
+    },
+    Video(VideoPreview),
 }
 
 impl Default for PagesState {
@@ -142,7 +178,7 @@ impl PagesState {
         }
     }
 
-    fn thumb(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    fn thumb(&mut self, ctx: &egui::Context, path: &str, video: bool) -> Option<egui::TextureHandle> {
         let now = Instant::now();
         if let Some(thumb) = self.thumbnails.get_mut(path) {
             thumb.last_used = now;
@@ -159,7 +195,7 @@ impl PagesState {
         if self.loader.is_none() {
             self.loader = ThumbnailLoader::start(ctx);
         }
-        if self.loader.as_ref()?.requests.try_send(path.to_string()).is_ok() {
+        if self.loader.as_ref()?.requests.try_send((path.to_string(), video)).is_ok() {
             self.thumbnails.insert(path.to_string(), Thumbnail { state: ThumbnailState::Requested, last_used: now });
         }
         None
@@ -208,18 +244,20 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
         std::thread::spawn(move || tasks::run_file_job(job, f, false));
     }
     // window shortcuts
-    let (pal, k1, k2, k3) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::K), i.modifiers.command && i.key_pressed(egui::Key::Num1), i.modifiers.command && i.key_pressed(egui::Key::Num2), i.modifiers.command && i.key_pressed(egui::Key::Num3)));
-    if pal {
-        app.pages_state.palette = Some((String::new(), 0));
-    }
-    if k1 {
-        app.page = Page::Captures;
-    }
-    if k2 {
-        app.page = Page::Hotkeys;
-    }
-    if k3 {
-        app.page = Page::Settings;
+    if !app.settings_state.developer_warning {
+        let (pal, k1, k2, k3) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::K), i.modifiers.command && i.key_pressed(egui::Key::Num1), i.modifiers.command && i.key_pressed(egui::Key::Num2), i.modifiers.command && i.key_pressed(egui::Key::Num3)));
+        if pal {
+            app.pages_state.palette = Some((String::new(), 0));
+        }
+        if k1 {
+            app.page = Page::Captures;
+        }
+        if k2 {
+            app.page = Page::Hotkeys;
+        }
+        if k3 {
+            app.page = Page::Settings;
+        }
     }
 
     egui::TopBottomPanel::top("header").exact_height(46.0).frame(egui::Frame::default().fill(tk.panel).inner_margin(egui::Margin::symmetric(14, 0)).stroke(egui::Stroke::new(1.0, tk.border))).show(ctx, |ui| {
@@ -230,11 +268,11 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("logo_tex"), tx.clone()));
                 tx
             });
-            ui.image((logo.id(), Vec2::splat(20.0)));
+            let emblem = ui.image((logo.id(), Vec2::splat(20.0)));
             // wordmark centred on the icon's vertical centre
             let g = ui.painter().layout_no_wrap("BTShareX".into(), egui::FontId::new(17.0, theme::serif()), tk.text);
             let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 4.0, 20.0), egui::Sense::hover());
-            ui.painter().galley(egui::pos2(r.min.x + 4.0, r.center().y - g.size().y / 2.0 + 3.0), g, tk.text);
+            ui.painter().galley(egui::pos2(r.min.x + 4.0, emblem.rect.center().y - g.mesh_bounds.center().y), g, tk.text);
             ui.add_space(14.0);
             ui.spacing_mut().item_spacing.x = 0.0;
             for (p, label) in [(Page::Captures, t("Captures")), (Page::Hotkeys, t("Hotkeys")), (Page::Settings, t("Settings"))] {
@@ -277,8 +315,14 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
             Page::Support => support(app, ui, entering),
         }
     });
-    lightbox(app, ctx);
+    super::settings::draw_debug_hud(app, ctx);
+    if app.page == Page::Captures {
+        lightbox(app, ctx);
+    } else {
+        app.pages_state.lightbox = None;
+    }
     palette(app, ctx);
+    super::settings::show_developer_warning(app, ctx);
 }
 
 // ------------------------------------------------------------------ command palette
@@ -286,16 +330,9 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
 fn palette(app: &mut App, ctx: &egui::Context) {
     let Some((mut query, mut sel)) = app.pages_state.palette.take() else { return };
     let tk = tokens(ctx);
-    let q = query.to_lowercase();
-    let matches: Vec<Action> = Action::ALL.iter().skip(1).copied().filter(|a| q.is_empty() || t(a.label()).to_lowercase().contains(&q) || a.label().to_lowercase().contains(&q) || t(a.category()).to_lowercase().contains(&q)).take(9).collect();
     let (up, down, enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-    if down {
-        sel = (sel + 1).min(matches.len().saturating_sub(1));
-    }
-    if up {
-        sel = sel.saturating_sub(1);
-    }
     let mut run: Option<Action> = None;
+    let mut developer = false;
     let mut close = esc;
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("palette_dim")).fixed_pos(screen.min).order(egui::Order::Middle).show(ctx, |ui| {
@@ -316,6 +353,22 @@ fn palette(app: &mut App, ctx: &egui::Context) {
                     sel = 0;
                 }
             });
+            if query.trim() == "DEV" {
+                developer = true;
+                return;
+            }
+            let q = query.to_lowercase();
+            let matches: Vec<Action> = Action::ALL.iter().skip(1).copied()
+                .filter(|a| q.is_empty() || t(a.label()).to_lowercase().contains(&q) || a.label().to_lowercase().contains(&q) || t(a.category()).to_lowercase().contains(&q))
+                .take(9)
+                .collect();
+            sel = sel.min(matches.len().saturating_sub(1));
+            if down {
+                sel = (sel + 1).min(matches.len().saturating_sub(1));
+            }
+            if up {
+                sel = sel.saturating_sub(1);
+            }
             theme::divider(ui);
             for (i, a) in matches.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
@@ -333,16 +386,19 @@ fn palette(app: &mut App, ctx: &egui::Context) {
             if matches.is_empty() {
                 ui.label(RichText::new(t("No matching action")).color(tk.muted));
             }
+            if enter {
+                run = matches.get(sel).copied();
+            }
         });
     });
-    if enter {
-        run = matches.get(sel).copied();
-    }
-    if let Some(a) = run {
-        app.run_action(ctx, a, None);
+    if close {
         return;
     }
-    if !close {
+    if developer {
+        super::settings::open_developer_options(app, ctx);
+    } else if let Some(a) = run {
+        app.run_action(ctx, a, None);
+    } else {
         app.pages_state.palette = Some((query, sel));
     }
 }
@@ -426,7 +482,7 @@ fn item_matches(it: &HistoryItem, f: Filter) -> bool {
     match f {
         Filter::All => true,
         Filter::Images => it.is_image(),
-        Filter::Videos => it.kind == "Video" || crate::codec::is_video_ext(std::path::Path::new(&it.file_name).extension().and_then(|e| e.to_str()).unwrap_or("")),
+        Filter::Videos => it.is_video(),
         Filter::Uploads => !it.url.is_empty(),
     }
 }
@@ -547,7 +603,8 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, it: &HistoryItem, ctx: &egui::C
     let thumb_rect = egui::Rect::from_min_size(rect.min + Vec2::new(6.0, 8.0), Vec2::new(64.0, h - 16.0));
     ui.painter().rect(thumb_rect, 4.0, tk.surface, egui::Stroke::new(1.0, tk.border), egui::StrokeKind::Inside);
     let file_exists = !it.file_path.is_empty() && std::path::Path::new(&it.file_path).exists();
-    let tex = if it.is_image() && file_exists { app.pages_state.thumb(ctx, &it.file_path) } else { None };
+    let video = it.is_video();
+    let tex = if (video || it.is_image()) && file_exists { app.pages_state.thumb(ctx, &it.file_path, video) } else { None };
     match tex.clone() {
         Some(tx) => {
             let sz = tx.size_vec2();
@@ -555,7 +612,7 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, it: &HistoryItem, ctx: &egui::C
             ui.painter().image(tx.id(), egui::Rect::from_center_size(thumb_rect.center(), sz * s), egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         None => {
-            let ic = if it.kind == "Video" { Ic::Video } else if it.is_image() { Ic::Image } else if it.file_path.is_empty() { Ic::Link } else { Ic::File };
+            let ic = if video { Ic::Video } else if it.is_image() { Ic::Image } else if it.file_path.is_empty() { Ic::Link } else { Ic::File };
             icons::paint(ui, egui::Rect::from_center_size(thumb_rect.center(), Vec2::splat(18.0)), ic, tk.faint);
         }
     }
@@ -605,22 +662,25 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, it: &HistoryItem, ctx: &egui::C
         ui.painter().rect_filled(tr, 9.0, col.0);
         ui.painter().galley(tr.min + Vec2::new(6.0, 3.0), galley, col.1);
     }
-    if resp.clicked() && file_exists && it.is_image() {
-        let full: Arc<Mutex<Option<image::RgbaImage>>> = Arc::new(Mutex::new(None));
-        let (f2, path, c2) = (full.clone(), it.file_path.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            if let Ok(img) = crate::codec::load_image(std::path::Path::new(&path)) {
-                *f2.lock() = Some(tasks::make_thumb(&img, 2400));
-                c2.request_repaint();
-            }
-        });
-        app.pages_state.lightbox = Some(Lightbox { item: it.clone(), from: thumb_rect, opened: Instant::now(), closing: None, thumb: tex.clone(), full, tex: None });
+    if resp.clicked() && file_exists && (video || it.is_image()) {
+        let media = if video {
+            LightboxMedia::Video(VideoPreview::open(PathBuf::from(&it.file_path), ctx))
+        } else {
+            let full = Arc::new(Mutex::new(None));
+            let (f2, path, c2) = (full.clone(), it.file_path.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if let Ok(img) = crate::codec::load_image(std::path::Path::new(&path)) {
+                    *f2.lock() = Some(tasks::make_thumb(&img, 2400));
+                    c2.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+            LightboxMedia::Image { thumb: tex, full, tex: None }
+        };
+        app.pages_state.lightbox = Some(Lightbox { item: it.clone(), from: thumb_rect, opened: Instant::now(), closing: None, media });
     }
     if resp.double_clicked() {
         if file_exists {
-            if it.is_image() {
-                // single click already opened the preview
-            } else {
+            if !it.is_image() && !video {
                 platform::open_path(std::path::Path::new(&it.file_path));
             }
         } else if !it.url.is_empty() {
@@ -1094,20 +1154,34 @@ fn lightbox(app: &mut App, ctx: &egui::Context) {
         app.pages_state.lightbox = None;
         return;
     }
-    if lb.tex.is_none() {
-        if let Some(img) = lb.full.lock().take() {
-            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-            lb.tex = Some(ctx.load_texture("lightbox", ci, egui::TextureOptions::LINEAR));
+    let mut dimensions = [lb.item.width, lb.item.height];
+    let tex = match &mut lb.media {
+        LightboxMedia::Image { thumb, full, tex } => {
+            if let Some(img) = full.lock().take() {
+                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                *tex = Some(ctx.load_texture("lightbox", ci, egui::TextureOptions::LINEAR));
+            }
+            tex.clone().or_else(|| thumb.clone())
         }
+        LightboxMedia::Video(player) => {
+            player.update(ctx);
+            dimensions = player.playback.size;
+            player.texture.clone()
+        }
+    };
+    let video = matches!(lb.media, LightboxMedia::Video(_));
+    if dimensions.contains(&0) {
+        dimensions = tex.as_ref().map(|t| t.size().map(|n| n as u32)).unwrap_or([640, 360]);
     }
-    let tex = lb.tex.clone().or_else(|| lb.thumb.clone());
     let screen = ctx.screen_rect();
     let area = egui::Rect::from_min_max(egui::pos2(screen.min.x, screen.min.y + 46.0), screen.max);
-    let (iw, ih) = (lb.item.width.max(1) as f32, lb.item.height.max(1) as f32);
-    let (iw, ih) = tex.as_ref().map(|t| (t.size_vec2().x, t.size_vec2().y)).filter(|_| lb.item.width == 0).unwrap_or((iw, ih));
-    let max = egui::vec2(area.width() * 0.86, area.height() - 150.0);
+    let [iw, ih] = dimensions.map(|n| n as f32);
+    let max = egui::vec2(area.width() * 0.86, (area.height() - 150.0).max(40.0));
     let sc = (max.x / iw).min(max.y / ih).min(1.0 / ctx.pixels_per_point() * ctx.pixels_per_point().max(1.0) * 4.0);
-    let target = egui::Rect::from_center_size(egui::pos2(area.center().x, area.min.y + 24.0 + max.y / 2.0), egui::vec2(iw * sc, ih * sc));
+    let size = egui::vec2(iw * sc, ih * sc);
+    // Keep the entire preview stack centered even for wide recordings.
+    let footer = if video { 108.0 } else { 72.0 };
+    let target = egui::Rect::from_center_size(area.center() - egui::vec2(0.0, footer / 2.0), size);
     let lerp = |a: egui::Rect, b: egui::Rect| egui::Rect::from_min_max(a.min + (b.min - a.min) * k, a.max + (b.max - a.max) * k);
     let rect = lerp(lb.from, target);
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1125,14 +1199,36 @@ fn lightbox(app: &mut App, ctx: &egui::Context) {
         // caption + actions fade in once the image has arrived
         if k > 0.6 {
             let a = ((k - 0.6) / 0.4).clamp(0.0, 1.0);
-            let y = target.max.y + 16.0;
-            let caption = format!("{}   {} × {}   {}", lb.item.file_name, lb.item.width, lb.item.height, crate::paths::human_size(lb.item.size));
+            let mut y = target.max.y + 16.0;
+            if let LightboxMedia::Video(player) = &mut lb.media {
+                let controls = egui::Rect::from_center_size(
+                    egui::pos2(area.center().x, y + 12.0),
+                    egui::vec2(target.width().clamp(320.0, 510.0).min(area.width() - 24.0), 30.0),
+                );
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(controls));
+                if let Some(error) = &player.error {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t("Preview unavailable"), egui::FontId::proportional(14.0), tk.text);
+                    bar.add(egui::Label::new(RichText::new(error).small().color(tk.muted)).truncate()).on_hover_text(error);
+                } else if tex.is_none() {
+                    bar.centered_and_justified(|ui| { ui.spinner(); });
+                } else {
+                    video_controls(&mut bar, player);
+                }
+                y += 36.0;
+            }
+            let caption = format!("{}   {} \u{00d7} {}   {}", lb.item.file_name, dimensions[0], dimensions[1], crate::paths::human_size(lb.item.size));
             ui.painter().text(egui::pos2(area.center().x, y), egui::Align2::CENTER_TOP, caption, egui::FontId::proportional(12.0), tk.muted.gamma_multiply(a));
-            let row_w = 4.0 * 92.0 + 3.0 * 8.0 + 8.0 + 32.0;
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(area.center().x - row_w / 2.0, y + 26.0), egui::vec2(row_w + 20.0, 36.0))));
+            let first = if video { ("open", Ic::Video, t("Open")) } else { ("edit", Ic::Pencil, t("Edit")) };
+            let actions = [first, ("copy", Ic::Copy, t("Copy")), ("delete", Ic::Trash, t("Delete")), ("upload", Ic::Upload, t("Upload"))];
+            let widths = actions.iter().map(|(_, _, label)| {
+                ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), tk.text).size().x + 38.0
+            });
+            let row_w = widths.sum::<f32>() + 4.0 * ui.spacing().item_spacing.x + 34.0;
+            let row = egui::Rect::from_center_size(egui::pos2(area.center().x, y + 41.0), egui::vec2(row_w, 30.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
             child.multiply_opacity(a);
             child.horizontal(|ui| {
-                for (key, ic, label) in [("edit", Ic::Pencil, t("Edit")), ("copy", Ic::Copy, t("Copy")), ("delete", Ic::Trash, t("Delete")), ("upload", Ic::Upload, t("Upload"))] {
+                for (key, ic, label) in actions {
                     if icons::labeled(ui, ic, label).clicked() {
                         action = Some(key);
                     }
@@ -1144,9 +1240,38 @@ fn lightbox(app: &mut App, ctx: &egui::Context) {
             });
         }
     });
+    if close || matches!(action, Some("open" | "upload" | "delete")) {
+        if let LightboxMedia::Video(player) = &lb.media {
+            player.send(VideoCommand::Pause);
+        }
+    }
     let item = lb.item.clone();
     let path = PathBuf::from(&item.file_path);
     match action {
+        Some("open") => {
+            platform::open_path(&path);
+            close = true;
+        }
+        Some("copy") if video => {
+            let _ = platform::clipboard_set_files(&[path]);
+        }
+        Some("delete") if video => {
+            let preview = app.pages_state.lightbox.take().unwrap();
+            let LightboxMedia::Video(player) = preview.media else { unreachable!() };
+            let history = app.history.clone();
+            let handle = app.ui.clone();
+            std::thread::spawn(move || {
+                if let Some(worker) = player.stop() {
+                    let _ = worker.join();
+                }
+                match platform::recycle(&path) {
+                    Ok(()) => history.remove(item.id),
+                    Err(error) => handle.toast(super::Toast { title: t("Delete").into(), text: error, ..Default::default() }),
+                }
+                handle.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            });
+            return;
+        }
         Some("edit") => {
             if let Ok(img) = crate::codec::load_image(&path) {
                 app.open_editor(img, t("Image editor"), None, None);
@@ -1185,4 +1310,42 @@ fn lightbox(app: &mut App, ctx: &egui::Context) {
             ctx.request_repaint();
         }
     }
+}
+
+fn video_controls(ui: &mut egui::Ui, player: &mut VideoPreview) {
+    let playback = player.playback;
+    let time = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
+    ui.horizontal_centered(|ui| {
+        let (icon, label) = if playback.playing { (Ic::Pause, t("Pause")) } else { (Ic::Play, t("Play")) };
+        if icons::button(ui, icon, label).clicked() {
+            player.send(VideoCommand::TogglePlay);
+        }
+        let mut position = player.scrubbing.unwrap_or(playback.position);
+        let stamp = format!("{} / {}", time(position), time(playback.duration));
+        let stamp_width = ui.painter().layout_no_wrap(stamp.clone(), egui::TextStyle::Monospace.resolve(ui.style()), ui.visuals().text_color()).size().x;
+        let audio_width = match playback.audio {
+            PreviewAudio::None => 0.0,
+            PreviewAudio::Native { .. } => 70.0,
+            PreviewAudio::ExportOnly => 94.0,
+        };
+        let gap = ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width = (ui.available_width() - stamp_width - gap - audio_width).max(40.0);
+        let slider = ui.add(egui::Slider::new(&mut position, 0.0..=playback.duration).show_value(false));
+        if slider.dragged() {
+            player.scrubbing = Some(position);
+        } else if slider.changed() || slider.drag_stopped() {
+            player.scrubbing = None;
+            player.send(VideoCommand::Seek(position));
+        }
+        ui.monospace(stamp);
+        match playback.audio {
+            PreviewAudio::Native { muted } => {
+                if ui.button(if muted { t("Unmute") } else { t("Mute") }).clicked() {
+                    player.send(VideoCommand::ToggleMute);
+                }
+            }
+            PreviewAudio::ExportOnly => { ui.small(t("Audio on export")); }
+            PreviewAudio::None => {}
+        }
+    });
 }

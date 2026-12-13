@@ -1,5 +1,7 @@
 //! Application shell: command routing, windows/viewports, background services.
 
+mod debug;
+mod debug_versions;
 pub mod icons;
 mod icons_gen;
 pub mod overlay;
@@ -7,6 +9,7 @@ pub mod pages;
 pub mod settings;
 pub mod tasks;
 pub mod theme;
+mod video_preview;
 pub mod windows;
 
 use crate::config::{log, Action, AfterCaptureTask, AfterUploadTask, Config, QuickTask, RecordOutput, TaskSettings, TrayClickAction};
@@ -166,11 +169,19 @@ pub struct App {
     pub hotkey_failed: Vec<u64>,
     pub fonts_lang: String,
     boot: Instant,
+    renderer_ready: Duration,
+    first_frame_time: Duration,
+    renderer_name: String,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, cfg: Config, start_hidden: bool, args: Vec<String>, boot: Instant, startup_ready: std::sync::mpsc::Sender<()>) -> Self {
-        log::info(&format!("Renderer ready after {} ms", boot.elapsed().as_millis()));
+        let renderer_ready = boot.elapsed();
+        let renderer_name = cc.wgpu_render_state.as_ref().map_or_else(|| "OpenGL".into(), |state| {
+            let info = state.adapter.get_info();
+            format!("{:?} / {}", info.backend, info.name)
+        });
+        log::info(&format!("Renderer ready after {} ms", renderer_ready.as_millis()));
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = unbounded();
         let ui = UiHandle { tx: tx.clone(), ctx: ctx.clone(), cancels: Arc::new(Mutex::new(HashMap::new())) };
@@ -225,6 +236,9 @@ impl App {
             hotkey_failed: Vec::new(),
             fonts_lang: lang.to_string(),
             boot,
+            renderer_ready,
+            renderer_name,
+            first_frame_time: Duration::ZERO,
         };
         app.apply_hotkeys();
         app.start_watchers();
@@ -248,12 +262,19 @@ impl App {
     }
 
     pub fn save_config(&mut self) {
-        self.cfg.naming.auto_increment = tasks::increment();
-        if let Err(e) = self.cfg.save(&crate::paths::config_file()) {
+        if let Err(e) = self.try_save_config() {
             log::error(&format!("Could not save settings: {e}"));
+            self.cfg_dirty = false;
+            self.last_save = Instant::now();
         }
+    }
+
+    pub fn try_save_config(&mut self) -> Result<(), String> {
+        self.cfg.naming.auto_increment = tasks::increment();
+        self.cfg.save(&crate::paths::config_file())?;
         self.cfg_dirty = false;
         self.last_save = Instant::now();
+        Ok(())
     }
 
     pub fn apply_hotkeys(&mut self) {
@@ -342,8 +363,8 @@ impl App {
             return;
         }
         if !self.start_hidden {
-            let r = platform::window_rect(self.root_hwnd);
-            if r.w > 100 && r.x > -20000 {
+            let r = platform::outer_window_rect(self.root_hwnd);
+            if r.w > 100 && r.h > 100 && platform::monitors().iter().any(|m| m.work.contains(r.x + 50, r.y + 20)) {
                 self.cfg.ui.window_pos = Some([r.x as f32, r.y as f32]);
                 self.mark_dirty();
             }
@@ -359,20 +380,24 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn restore_bounds(&mut self) -> Rect {
+        let rect = main_window_bounds(&platform::monitors(), self.cfg.ui.window_pos, self.cfg.ui.window_size, platform::main_window_frame);
+        let pos = Some([rect.x as f32, rect.y as f32]);
+        if self.cfg.ui.window_pos != pos {
+            self.cfg.ui.window_pos = pos;
+            self.mark_dirty();
+        }
+        rect
+    }
+
     pub fn show_main(&mut self, ctx: &egui::Context) {
         if self.root_hwnd == 0 {
             return;
         }
         if self.parked {
             self.trim_at = None;
-            let monitors = platform::monitors();
-            let (mon, scale) = monitors.iter().find(|m| m.primary).map(|m| (m.work, m.scale)).unwrap_or((Rect::new(0, 0, 1280, 800), 1.0));
-            let (w, h) = ((self.cfg.ui.window_size[0] * scale) as i32, (self.cfg.ui.window_size[1] * scale) as i32);
-            let (x, y) = match self.cfg.ui.window_pos {
-                Some(p) if monitors.iter().any(|m| m.work.contains(p[0] as i32 + 50, p[1] as i32 + 20)) => (p[0] as i32, p[1] as i32),
-                _ => (mon.x + (mon.w - w) / 2, mon.y + (mon.h - h) / 2),
-            };
-            platform::set_tool_window(self.root_hwnd, false, Some(Rect::new(x, y, w.min(mon.w), h.min(mon.h))));
+            let rect = self.restore_bounds();
+            platform::set_tool_window(self.root_hwnd, false, Some(rect));
             self.parked = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1136,6 +1161,11 @@ impl eframe::App for App {
                 self.start_hidden = false;
             } else if hwnd != 0 {
                 platform::set_tool_window(hwnd, false, None);
+                // Saved Win32 coordinates are physical pixels, unlike ViewportBuilder points.
+                if self.cfg.ui.window_pos.is_some() {
+                    let rect = self.restore_bounds();
+                    platform::set_window_rect(hwnd, rect, false, false);
+                }
             }
         }
         while let Ok(cmd) = self.rx.try_recv() {
@@ -1252,7 +1282,8 @@ impl eframe::App for App {
         }
         if let Some(ready) = startup_ready {
             let _ = ready.send(());
-            log::info(&format!("Startup to first frame: {} ms", self.boot.elapsed().as_millis()));
+            self.first_frame_time = self.boot.elapsed();
+            log::info(&format!("Startup to first frame: {} ms", self.first_frame_time.as_millis()));
         }
     }
 }
@@ -1293,4 +1324,43 @@ impl App {
         let img = out.image;
         std::thread::spawn(move || tasks::run_image_job(job, img, Default::default()));
     }
+}
+
+
+fn main_window_bounds(monitors: &[platform::Monitor], pos: Option<[f32; 2]>, size: [f32; 2], frame: fn(f32) -> (i32, i32)) -> Rect {
+    // The title bar must remain reachable, including on monitors left of the primary.
+    let saved = pos.and_then(|[x, y]| {
+        let (x, y) = (x as i32, y as i32);
+        monitors.iter().find(|m| m.work.contains(x.saturating_add(50), y.saturating_add(20)))
+            .map(|m| (m, x, y))
+    });
+    let monitor = saved.map(|(m, _, _)| m)
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first());
+    let (area, scale) = monitor.map(|m| (m.work, m.scale)).unwrap_or((Rect::new(0, 0, 1280, 800), 1.0));
+    let (dw, dh) = frame(scale);
+    let w = ((size[0].max(600.0) * scale).round() as i32).saturating_add(dw).min(area.w);
+    let h = ((size[1].max(420.0) * scale).round() as i32).saturating_add(dh).min(area.h);
+    let (x, y) = match saved {
+        Some((_, x, y)) => (x.clamp(area.x, area.right() - w), y.clamp(area.y, area.bottom() - h)),
+        None => (area.x + (area.w - w) / 2, area.y + (area.h - h) / 2),
+    };
+    Rect::new(x, y, w, h)
+}
+
+#[test]
+fn restores_reachable_window_in_physical_pixels() {
+    let monitor = |work, primary, scale| platform::Monitor {
+        rect: work, work, primary, scale, name: String::new(),
+    };
+    let screens = [
+        monitor(Rect::new(0, 0, 1920, 1040), true, 1.25),
+        monitor(Rect::new(-1600, 0, 1600, 900), false, 1.0),
+    ];
+    let bounds = |pos| main_window_bounds(&screens, Some(pos), [800.0, 600.0], |_| (0, 0));
+    assert_eq!(main_window_bounds(&screens, None, [800.0, 600.0], |_| (18, 47)), Rect::new(451, 121, 1018, 797));
+    assert_eq!(bounds([-18732.0, -18750.0]), Rect::new(460, 145, 1000, 750));
+    assert_eq!(bounds([-1500.0, 80.0]), Rect::new(-1500, 80, 800, 600));
+    assert_eq!(bounds([100.0, 80.0]), Rect::new(100, 80, 1000, 750));
+    assert_eq!(bounds([1800.0, 900.0]), Rect::new(920, 290, 1000, 750));
 }

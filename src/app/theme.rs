@@ -118,20 +118,23 @@ pub fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             // does not query both graphics drivers a second time.
             let preference = setup.power_preference;
             setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
-                adapters.iter()
-                    .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
-                    .min_by_key(|adapter| {
-                        use wgpu::{DeviceType, PowerPreference};
-                        match (preference, adapter.get_info().device_type) {
-                            (PowerPreference::None, _) => 0,
-                            (PowerPreference::LowPower, DeviceType::IntegratedGpu)
-                            | (PowerPreference::HighPerformance, DeviceType::DiscreteGpu) => 1,
-                            (_, DeviceType::IntegratedGpu | DeviceType::DiscreteGpu) => 2,
-                            (_, DeviceType::Other) => 3,
-                            (_, DeviceType::VirtualGpu) => 4,
-                            (_, DeviceType::Cpu) => 5,
-                        }
-                    })
+                // Probe presentation support in preference order. On hybrid laptops,
+                // consulting the discrete driver's surface can wake a sleeping GPU.
+                let mut ranked: Vec<_> = adapters.iter().collect();
+                ranked.sort_by_key(|adapter| {
+                    use wgpu::{DeviceType, PowerPreference};
+                    match (preference, adapter.get_info().device_type) {
+                        (PowerPreference::None, _) => 0,
+                        (PowerPreference::LowPower, DeviceType::IntegratedGpu)
+                        | (PowerPreference::HighPerformance, DeviceType::DiscreteGpu) => 1,
+                        (_, DeviceType::IntegratedGpu | DeviceType::DiscreteGpu) => 2,
+                        (_, DeviceType::Other) => 3,
+                        (_, DeviceType::VirtualGpu) => 4,
+                        (_, DeviceType::Cpu) => 5,
+                    }
+                });
+                ranked.into_iter()
+                    .find(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
                     .cloned()
                     .ok_or_else(|| "No Vulkan adapter supports the window".to_owned())
             }));

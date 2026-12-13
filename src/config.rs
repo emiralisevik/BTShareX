@@ -874,6 +874,8 @@ pub struct UiSettings {
     pub window_pos: Option<[f32; 2]>,
     pub list_view: bool,
     pub vsync: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub developer_options: bool,
 }
 
 impl Default for UiSettings {
@@ -891,6 +893,7 @@ impl Default for UiSettings {
             window_pos: None,
             list_view: false,
             vsync: true,
+            developer_options: false,
         }
     }
 }
