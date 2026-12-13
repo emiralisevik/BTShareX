@@ -98,6 +98,7 @@ pub struct Overlay {
     shot: Arc<RgbaImage>,
     vs: Rect,
     tiles: Vec<(egui::TextureHandle, Rect)>,
+    monitors: Vec<platform::Monitor>,
     windows: Vec<WinInfo>,
     children: Vec<Rect>,
     sel: Option<Rect>,
@@ -128,6 +129,19 @@ pub struct Overlay {
 
 const HANDLE: f32 = 6.0;
 
+fn tile_image(img: &RgbaImage, r: Rect) -> egui::ColorImage {
+    let (w, h) = (r.w as usize, r.h as usize);
+    let mut pixels = Vec::with_capacity(w * h);
+    let x = r.x as usize * 4;
+    let stride = img.width() as usize * 4;
+    for row in img.as_raw().chunks_exact(stride).skip(r.y as usize).take(h) {
+        pixels.extend(row[x..x + w * 4].chunks_exact(4).map(|p| {
+            Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])
+        }));
+    }
+    egui::ColorImage { size: [w, h], pixels }
+}
+
 impl Overlay {
     pub fn new(ctx: &egui::Context, mode: Mode, wf: Option<u64>, cfg: &Config, cursor: bool) -> Result<Self, String> {
         let (shot, vs) = crate::capture::capture_fullscreen(cursor)?;
@@ -142,20 +156,23 @@ impl Overlay {
             let h = tile.min(shot.height() - y);
             while x < shot.width() {
                 let w = tile.min(shot.width() - x);
-                let sub = image::imageops::crop_imm(&shot, x, y, w, h).to_image();
-                let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], sub.as_raw());
-                let tex = ctx.load_texture(format!("overlay-{x}-{y}"), ci, opts);
-                tiles.push((tex, Rect::new(x as i32, y as i32, w as i32, h as i32)));
+                let r = Rect::new(x as i32, y as i32, w as i32, h as i32);
+                let tex = ctx.load_texture(format!("overlay-{x}-{y}"), tile_image(&shot, r), opts);
+                tiles.push((tex, r));
                 x += tile;
             }
             y += tile;
         }
+        let monitors = platform::monitors();
+        let (x, y) = platform::cursor_pos();
+        let toolbar_mon = monitors.iter().find(|m| m.rect.contains(x, y)).or(monitors.first()).map_or(vs, |m| m.rect);
         Ok(Overlay {
             mode,
             wf,
             shot: Arc::new(shot),
             vs,
             tiles,
+            monitors,
             windows,
             children: Vec::new(),
             sel: None,
@@ -180,8 +197,12 @@ impl Overlay {
             drawing: None,
             editing: None,
             step: 1,
-            toolbar_mon: { let (x, y) = platform::cursor_pos(); platform::monitor_at(x, y).map(|m| m.rect).unwrap_or(vs) },
+            toolbar_mon,
         })
+    }
+
+    fn monitor_rect_at(&self, x: i32, y: i32) -> Option<Rect> {
+        self.monitors.iter().find(|m| m.rect.contains(x, y)).or(self.monitors.first()).map(|m| m.rect)
     }
 
     fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
@@ -269,8 +290,7 @@ impl Overlay {
         let base = self.composite.clone().unwrap_or_else(|| self.shot.clone());
         let opts = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..Default::default() };
         for (tex, r) in &mut self.tiles {
-            let sub = image::imageops::crop_imm(&*base, r.x as u32, r.y as u32, r.w as u32, r.h as u32).to_image();
-            tex.set(egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], sub.as_raw()), opts);
+            tex.set(tile_image(&base, *r), opts);
         }
     }
 
@@ -374,7 +394,7 @@ impl Overlay {
 
     pub fn show(&mut self, ctx: &egui::Context, cfg: &Config) {
         let vid = egui::ViewportId::from_hash_of(&self.title);
-        let scale = platform::monitors().iter().find(|m| m.primary).map(|m| m.scale).unwrap_or(1.0);
+        let scale = self.monitors.iter().find(|m| m.primary).map_or(1.0, |m| m.scale);
         let builder = egui::ViewportBuilder::default()
             .with_title(self.title.clone())
             .with_decorations(false)
@@ -393,10 +413,14 @@ impl Overlay {
                 if platform::window_rect(h) != self.vs || self.positioned == 0 {
                     platform::set_window_rect(h, self.vs, true, true);
                     platform::activate_window(h);
+                } else {
+                    self.positioned = 30;
                 }
-                self.positioned += 1;
             }
-            ctx.request_repaint();
+            if self.positioned < 30 {
+                self.positioned += 1;
+                ctx.request_repaint();
+            }
         }
         if self.annot_dirty {
             self.rebuild();
@@ -476,7 +500,7 @@ impl Overlay {
             return self.finish_rect(vs, None);
         }
         if let Some(n) = num {
-            if let Some(m) = platform::monitors().get(n - 1) {
+            if let Some(m) = self.monitors.get(n - 1) {
                 let r = m.rect;
                 return self.finish_rect(r, None);
             }
@@ -490,8 +514,8 @@ impl Overlay {
             if let Some(r) = self.sel {
                 return self.finish_rect(r, None);
             }
-            if let Some(m) = platform::monitor_at(cx, cy) {
-                return self.finish_rect(m.rect, None);
+            if let Some(r) = self.monitor_rect_at(cx, cy) {
+                return self.finish_rect(r, None);
             }
         }
 
@@ -620,7 +644,7 @@ impl Overlay {
                 let clicked = (cx - sx).abs() <= 2 && (cy - sy).abs() <= 2 && self.shape != RegionShape::Freehand;
                 if clicked {
                     // click = snap to window / monitor under cursor
-                    let r = hover_rect.or_else(|| platform::monitor_at(cx, cy).map(|m| m.rect)).unwrap_or(self.vs);
+                    let r = hover_rect.or_else(|| self.monitor_rect_at(cx, cy)).unwrap_or(self.vs);
                     if self.mode == Mode::Ruler {
                         self.sel = None;
                     } else if self.quick_crop || cfg.region.instant_on_click {
@@ -749,8 +773,8 @@ impl Overlay {
             }
             // hint bar
             if self.sel.is_none() && self.drag_start.is_none() {
-                if let Some(m) = platform::monitor_at(cx, cy) {
-                    let top = to_pt(m.rect.x + m.rect.w / 2, m.rect.y);
+                if let Some(r) = self.monitor_rect_at(cx, cy) {
+                    let top = to_pt(r.x + r.w / 2, r.y);
                     let shape = match self.shape {
                         RegionShape::Rect => t("Rectangle"),
                         RegionShape::Ellipse => t("Ellipse"),
@@ -828,7 +852,7 @@ impl Overlay {
         }
         if self.can_draw() {
             if let Some(a) = self.toolbar(ctx, &to_pt) {
-                let r = self.sel.or_else(|| platform::monitor_at(cx, cy).map(|m| m.rect)).unwrap_or(self.vs);
+                let r = self.sel.or_else(|| self.monitor_rect_at(cx, cy)).unwrap_or(self.vs);
                 self.editing = None;
                 if self.annot_dirty {
                     self.rebuild();
@@ -877,7 +901,9 @@ impl Overlay {
             }
         }
         ctx.set_cursor_icon(if self.can_draw() && self.tool == DrawTool::Text { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        if self.annot_dirty {
+            ctx.request_repaint();
+        }
     }
 }
 

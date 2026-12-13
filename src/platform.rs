@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -336,7 +336,7 @@ pub fn set_window_rect(h: isize, r: Rect, topmost: bool, show: bool) {
 }
 
 /// Hide/show a window from the taskbar and Alt+Tab (used for "minimize to tray").
-pub fn set_tool_window(h: isize, tool: bool) {
+pub fn set_tool_window(h: isize, tool: bool, rect: Option<Rect>) {
     unsafe {
         let w = hwnd(h);
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
@@ -347,10 +347,13 @@ pub fn set_tool_window(h: isize, tool: bool) {
                 let _ = ShowWindow(w, SW_HIDE);
             }
             SetWindowLongPtrW(w, GWL_EXSTYLE, nex as isize);
-            if vis {
+            if vis && rect.is_none() {
                 let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
             }
         }
+    }
+    if let Some(rect) = rect {
+        set_window_rect(h, rect, false, true);
     }
 }
 
@@ -597,34 +600,61 @@ fn synth(tones: &[(f32, f32)], vol: f32) -> Vec<u8> {
 
 // ------------------------------------------------------------------ single instance
 
-pub const PIPE_NAME: &str = r"\\.\pipe\BTShareX-Instance";
+const PIPE_NAME: PCWSTR = w!(r"\\.\pipe\BTShareX-Instance");
 
 /// Returns true if this is the first instance (holds a named mutex for process lifetime).
 pub fn acquire_single_instance() -> bool {
-    let name = wide("Local\\BTShareX-SingleInstance-Mutex");
     unsafe {
-        match windows::Win32::System::Threading::CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
-            Ok(h) => {
-                let already = GetLastError() == ERROR_ALREADY_EXISTS;
-                std::mem::forget(h);
-                !already
+        match CreateMutexW(None, false, w!("Local\\BTShareX-SingleInstance-Mutex")) {
+            Ok(h) if GetLastError() == ERROR_ALREADY_EXISTS => {
+                let _ = CloseHandle(h);
+                false
             }
-            Err(_) => true,
+            // The first instance keeps the named object alive until process exit.
+            _ => true,
         }
     }
 }
 
 /// Forwards command line arguments to the running instance.
 pub fn send_to_running_instance(args: &[String]) -> bool {
-    use std::io::Write;
-    for _ in 0..20 {
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(PIPE_NAME) {
-            let msg = serde_json::to_string(args).unwrap_or_default();
-            return f.write_all(msg.as_bytes()).is_ok();
+    use std::time::{Duration, Instant};
+    use windows::Win32::Storage::FileSystem::{CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING};
+    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let pipe = unsafe { CreateFileW(PIPE_NAME, FILE_GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) };
+        match pipe {
+            Ok(pipe) => {
+                let data;
+                let msg = if args.is_empty() { b"[]".as_slice() } else {
+                    data = serde_json::to_vec(args).unwrap_or_default();
+                    &data
+                };
+                let mut pid = 0;
+                let mut written = 0;
+                let result = unsafe {
+                    if GetNamedPipeServerProcessId(pipe, &mut pid).is_ok() {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    let result = WriteFile(pipe, Some(msg), Some(&mut written), None);
+                    let _ = CloseHandle(pipe);
+                    result
+                };
+                return result.is_ok() && written as usize == msg.len();
+            }
+            Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                if !unsafe { WaitNamedPipeW(PIPE_NAME, 10) }.as_bool() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if Instant::now() >= deadline {
+            return false;
+        }
     }
-    false
 }
 
 /// Listens for argument lists from later instances; calls `on_args` on a background thread.
@@ -634,28 +664,33 @@ pub fn listen_for_instances(on_args: impl Fn(Vec<String>) + Send + 'static) {
     std::thread::Builder::new()
         .name("instance-pipe".into())
         .spawn(move || loop {
-            let name = wide(PIPE_NAME);
-            let h = unsafe { CreateNamedPipeW(PCWSTR(name.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 65536, 0, None) };
+            let h = unsafe { CreateNamedPipeW(PIPE_NAME, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 65536, 0, None) };
             if h.is_invalid() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
             unsafe {
-                let _ = ConnectNamedPipe(h, None);
-                let mut data = Vec::new();
-                let mut buf = [0u8; 4096];
                 loop {
-                    let mut read = 0u32;
-                    if ReadFile(h, Some(&mut buf), Some(&mut read), None).is_err() || read == 0 {
-                        break;
+                    if let Err(e) = ConnectNamedPipe(h, None) {
+                        if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
+                            break;
+                        }
                     }
-                    data.extend_from_slice(&buf[..read as usize]);
+                    let mut data = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let mut read = 0u32;
+                        if ReadFile(h, Some(&mut buf), Some(&mut read), None).is_err() || read == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&buf[..read as usize]);
+                    }
+                    let _ = DisconnectNamedPipe(h);
+                    if let Ok(args) = serde_json::from_slice::<Vec<String>>(&data) {
+                        on_args(args);
+                    }
                 }
-                let _ = DisconnectNamedPipe(h);
                 let _ = CloseHandle(h);
-                if let Ok(args) = serde_json::from_slice::<Vec<String>>(&data) {
-                    on_args(args);
-                }
             }
         })
         .ok();

@@ -8,6 +8,7 @@
 
 use crate::config::{Config, Theme};
 use egui::{Color32, CornerRadius, FontFamily, FontId, RichText, Stroke};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -93,19 +94,71 @@ pub fn tokens(ctx: &egui::Context) -> Tokens {
     }
 }
 
-pub fn icon_data() -> egui::IconData {
-    let s = 64;
-    egui::IconData { rgba: crate::icon::emblem_rgba(s, false), width: s, height: s }
+pub fn icon_data() -> Arc<egui::IconData> {
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let s = 64;
+        Arc::new(egui::IconData { rgba: crate::icon::emblem_rgba(s, false), width: s, height: s })
+    }).clone()
+}
+
+pub fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+
+    let mut options = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        let default_descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = default_descriptor(adapter);
+            descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            descriptor
+        });
+        if setup.instance_descriptor.backends == wgpu::Backends::VULKAN {
+            // egui-wgpu already enumerates adapters. Reuse that list so wgpu
+            // does not query both graphics drivers a second time.
+            let preference = setup.power_preference;
+            setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+                adapters.iter()
+                    .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
+                    .min_by_key(|adapter| {
+                        use wgpu::{DeviceType, PowerPreference};
+                        match (preference, adapter.get_info().device_type) {
+                            (PowerPreference::None, _) => 0,
+                            (PowerPreference::LowPower, DeviceType::IntegratedGpu)
+                            | (PowerPreference::HighPerformance, DeviceType::DiscreteGpu) => 1,
+                            (_, DeviceType::IntegratedGpu | DeviceType::DiscreteGpu) => 2,
+                            (_, DeviceType::Other) => 3,
+                            (_, DeviceType::VirtualGpu) => 4,
+                            (_, DeviceType::Cpu) => 5,
+                        }
+                    })
+                    .cloned()
+                    .ok_or_else(|| "No Vulkan adapter supports the window".to_owned())
+            }));
+        }
+    }
+    options
 }
 
 pub fn system_dark() -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
-        .creation_flags(crate::platform::CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x0"))
-        .unwrap_or(true)
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let mut value = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    result == ERROR_SUCCESS && value == 0
 }
 
 pub fn serif() -> FontFamily {
@@ -180,18 +233,20 @@ pub fn apply(ctx: &egui::Context, cfg: &Config) {
 /// app using the font, so they don't count as BTShareX's own memory. Mapped once per file.
 fn read_font(file: &str) -> Option<&'static [u8]> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static MAPS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
-    let path = dir.join(file);
+    use std::sync::Mutex;
+    static MAPS: OnceLock<Mutex<HashMap<String, &'static [u8]>>> = OnceLock::new();
+    static FONT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     let mut maps = MAPS.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
-    if let Some(&ptr) = maps.get(file) {
-        let len = std::fs::metadata(&path).ok()?.len() as usize;
-        return Some(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) });
+    if let Some(&data) = maps.get(file) {
+        return Some(data);
     }
-    let (ptr, len) = crate::platform::map_file_readonly(&path)?;
-    maps.insert(file.to_string(), ptr as usize);
-    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+    let dir = FONT_DIR.get_or_init(|| {
+        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")
+    });
+    let (ptr, len) = crate::platform::map_file_readonly(&dir.join(file))?;
+    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+    maps.insert(file.to_string(), data);
+    Some(data)
 }
 
 /// Installs Windows' own fonts (plus script fonts for the chosen language).

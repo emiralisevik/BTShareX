@@ -229,6 +229,11 @@ pub fn encode_frame(w: usize, h: usize, cur: &[u8], prev: Option<&[u8]>) -> (Vec
             }
         })
         .collect();
+    let mut out = vec![prev.is_none() as u8];
+    pack::compress_into(&mut out, &modes);
+    if modes.iter().all(|&m| m == MODE_SKIP) {
+        return (out, false);
+    }
     let empty: &[u8] = &[];
     let prev_s = prev.unwrap_or(empty);
     let bands: Vec<Option<Vec<u8>>> = (0..g.ty)
@@ -242,15 +247,19 @@ pub fn encode_frame(w: usize, h: usize, cur: &[u8], prev: Option<&[u8]>) -> (Vec
             }
         })
         .collect();
-    let mut out = Vec::new();
-    out.push(prev.is_none() as u8);
-    pack::compress_into(&mut out, &modes);
     for b in bands.into_iter().flatten() {
         put_varint(&mut out, b.len() as u64);
         out.extend_from_slice(&b);
     }
-    let changed = modes.iter().any(|&m| m != MODE_SKIP);
-    (out, changed)
+    (out, true)
+}
+
+/// Encodes an unchanged frame without comparing or reading any pixels.
+pub fn encode_unchanged_frame(w: usize, h: usize) -> Vec<u8> {
+    let g = Geo::new(w, h);
+    let mut out = vec![0];
+    pack::compress_into(&mut out, &vec![MODE_SKIP; g.tx * g.ty]);
+    out
 }
 
 /// Decodes a frame payload into `buf` (BGRA), which must hold the previous frame.
@@ -272,6 +281,9 @@ pub fn decode_frame(w: usize, h: usize, payload: &[u8], buf: &mut [u8]) -> Optio
         pos += len;
         jobs.push((ty, d));
     }
+    if jobs.is_empty() {
+        return Some(key);
+    }
     let stride = w * 4;
     let band_bytes = TILE * stride;
     let mut bands: Vec<(usize, &mut [u8])> = buf.chunks_mut(band_bytes).enumerate().collect();
@@ -292,6 +304,7 @@ pub struct Writer {
     w: usize,
     h: usize,
     prev: Vec<u8>,
+    unchanged: Vec<u8>,
     have_prev: bool,
     last_key_us: u64,
     key_interval_us: u64,
@@ -321,7 +334,8 @@ impl Writer {
             out,
             w: header.width as usize,
             h: header.height as usize,
-            prev: vec![0; header.width as usize * header.height as usize * 4],
+            prev: Vec::new(),
+            unchanged: encode_unchanged_frame(header.width as usize, header.height as usize),
             have_prev: false,
             last_key_us: 0,
             key_interval_us: 4_000_000,
@@ -344,20 +358,30 @@ impl Writer {
 
     /// Adds a BGRA frame captured at `ts_us` microseconds from the recording start.
     pub fn write_frame(&mut self, bgra: &[u8], ts_us: u64) -> io::Result<()> {
-        if bgra.len() != self.prev.len() {
+        self.write_captured_frame(bgra, ts_us, true)
+    }
+
+    pub fn write_captured_frame(&mut self, bgra: &[u8], ts_us: u64, may_have_changed: bool) -> io::Result<()> {
+        if bgra.len() != self.w * self.h * 4 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame size mismatch"));
         }
         let key = !self.have_prev || ts_us.saturating_sub(self.last_key_us) >= self.key_interval_us;
-        let (data, _) = encode_frame(self.w, self.h, bgra, if key { None } else { Some(&self.prev) });
+        let encoded = (key || may_have_changed).then(|| {
+            encode_frame(self.w, self.h, bgra, if key { None } else { Some(&self.prev) })
+        });
+        let (data, changed) = encoded.as_ref().map_or((&self.unchanged[..], false), |(data, changed)| (&data[..], *changed));
         let mut payload = Vec::with_capacity(data.len() + 10);
         put_varint(&mut payload, ts_us);
-        payload.extend_from_slice(&data);
+        payload.extend_from_slice(data);
         let at = self.chunk(CH_VIDEO, &payload)?;
         if key {
             self.index.push((ts_us, at));
             self.last_key_us = ts_us;
         }
-        self.prev.copy_from_slice(bgra);
+        if changed || key {
+            self.prev.clear();
+            self.prev.extend_from_slice(bgra);
+        }
         self.have_prev = true;
         self.frames += 1;
         Ok(())
@@ -568,6 +592,17 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_frame_decodes_without_touching_pixels() {
+        let (w, h) = (70, 65);
+        let mut pixels = vec![63; w * h * 4];
+        let repeat = encode_unchanged_frame(w, h);
+        assert_eq!(repeat, encode_frame(w, h, &pixels, Some(&pixels)).0);
+        assert_eq!(decode_frame(w, h, &repeat, &mut pixels), Some(false));
+        assert!(pixels.iter().all(|&p| p == 63));
+    }
+
     #[test]
     fn roundtrip_frames() {
         let (w, h) = (200usize, 130usize);

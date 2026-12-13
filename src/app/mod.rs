@@ -25,9 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Set once the first frame has been produced (used by the startup watchdog).
-pub static UI_READY: AtomicBool = AtomicBool::new(false);
-
 // ------------------------------------------------------------------ shared types
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +47,6 @@ pub struct TaskInfo {
     pub error: String,
     pub url: String,
     pub file: Option<PathBuf>,
-    pub thumb: Option<Arc<RgbaImage>>,
     pub time: String,
 }
 
@@ -103,8 +99,9 @@ pub struct UiHandle {
 
 impl UiHandle {
     pub fn send(&self, c: Cmd) {
-        let _ = self.tx.send(c);
-        self.ctx.request_repaint();
+        if self.tx.send(c).is_ok() {
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
     pub fn toast(&self, t: Toast) {
         self.send(Cmd::Toast(t));
@@ -149,12 +146,12 @@ pub struct App {
     root_hwnd: isize,
     pub parked: bool,
     start_hidden: bool,
-    first_frame: bool,
+    startup_ready: Option<std::sync::mpsc::Sender<()>>,
+    trim_at: Option<Instant>,
     hotkeys: crate::hotkeys::HotkeyManager,
     tray: Option<crate::tray::Tray>,
     pub history: Arc<History>,
     pub tasks: Vec<TaskInfo>,
-    pub thumbs: HashMap<u64, egui::TextureHandle>,
     pub page: pages::Page,
     pub overlay: Option<overlay::Overlay>,
     pub editors: Vec<EditorWin>,
@@ -172,12 +169,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, cfg: Config, start_hidden: bool, args: Vec<String>, boot: Instant) -> Self {
-        log::info(&format!("GL window ready after {} ms", boot.elapsed().as_millis()));
+    pub fn new(cc: &eframe::CreationContext, cfg: Config, start_hidden: bool, args: Vec<String>, boot: Instant, startup_ready: std::sync::mpsc::Sender<()>) -> Self {
+        log::info(&format!("Renderer ready after {} ms", boot.elapsed().as_millis()));
         let ctx = cc.egui_ctx.clone();
         let (tx, rx) = unbounded();
         let ui = UiHandle { tx: tx.clone(), ctx: ctx.clone(), cancels: Arc::new(Mutex::new(HashMap::new())) };
-        crate::update::cleanup();
+        let p_ui = ui.clone();
+        platform::listen_for_instances(move |args| p_ui.send(Cmd::Args(args)));
         crate::update::AUTO.store(cfg.general.auto_update, std::sync::atomic::Ordering::Relaxed);
         crate::update::spawn(ui.clone(), || crate::update::AUTO.load(std::sync::atomic::Ordering::Relaxed));
         theme::apply(&ctx, &cfg);
@@ -197,8 +195,6 @@ impl App {
         } else {
             None
         };
-        let p_ui = ui.clone();
-        platform::listen_for_instances(move |args| p_ui.send(Cmd::Args(args)));
         tasks::set_increment(cfg.naming.auto_increment);
         let mut app = App {
             cfg,
@@ -209,12 +205,12 @@ impl App {
             root_hwnd: 0,
             parked: false,
             start_hidden,
-            first_frame: true,
+            startup_ready: Some(startup_ready),
+            trim_at: None,
             hotkeys,
             tray,
             history: Arc::new(History::new(crate::paths::history_file())),
             tasks: Vec::new(),
-            thumbs: HashMap::new(),
             page: pages::Page::Captures,
             overlay: None,
             editors: Vec::new(),
@@ -309,9 +305,16 @@ impl App {
         }
     }
 
+    fn workflow_override(&self, workflow: Option<u64>) -> Option<&crate::config::TaskOverride> {
+        workflow.and_then(|id| self.cfg.workflows.iter().find(|w| w.id == id)).map(|w| &w.overrides).filter(|o| o.enabled)
+    }
+
     pub fn task_settings(&self, workflow: Option<u64>) -> TaskSettings {
-        let ov = workflow.and_then(|id| self.cfg.workflows.iter().find(|w| w.id == id)).map(|w| &w.overrides);
-        TaskSettings::new(&self.cfg, ov)
+        TaskSettings::new(&self.cfg, self.workflow_override(workflow))
+    }
+
+    fn capture_cursor(&self, workflow: Option<u64>) -> bool {
+        self.workflow_override(workflow).and_then(|o| o.show_cursor).unwrap_or(self.cfg.capture.show_cursor)
     }
 
     pub fn job(&self, workflow: Option<u64>, title: &str) -> tasks::JobCtx {
@@ -338,21 +341,21 @@ impl App {
         if self.parked || self.root_hwnd == 0 {
             return;
         }
-        let r = platform::window_rect(self.root_hwnd);
-        if r.w > 100 && r.x > -20000 {
-            self.cfg.ui.window_pos = Some([r.x as f32, r.y as f32]);
-            self.mark_dirty();
+        if !self.start_hidden {
+            let r = platform::window_rect(self.root_hwnd);
+            if r.w > 100 && r.x > -20000 {
+                self.cfg.ui.window_pos = Some([r.x as f32, r.y as f32]);
+                self.mark_dirty();
+            }
         }
-        platform::set_tool_window(self.root_hwnd, true);
         let vs = platform::virtual_screen();
-        platform::set_window_rect(self.root_hwnd, Rect::new(vs.x - 8000, vs.y - 8000, 320, 240), false, true);
+        platform::set_tool_window(self.root_hwnd, true, Some(Rect::new(vs.x - 8000, vs.y - 8000, 320, 240)));
         self.parked = true;
-        // nothing on screen: free thumbnails and previews, then give idle pages back to Windows
+        // Free previews now and trim idle pages only if the window stays parked.
         self.pages_state.release_memory();
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            platform::trim_memory();
-        });
+        if self.recording.is_none() && self.editors.is_empty() {
+            self.trim_at = Some(Instant::now() + Duration::from_millis(1500));
+        }
         ctx.request_repaint();
     }
 
@@ -361,15 +364,15 @@ impl App {
             return;
         }
         if self.parked {
-            platform::set_tool_window(self.root_hwnd, false);
-            let mon = platform::monitors().into_iter().find(|m| m.primary).map(|m| m.work).unwrap_or(Rect::new(0, 0, 1280, 800));
-            let scale = platform::monitor_at(mon.x + 1, mon.y + 1).map(|m| m.scale).unwrap_or(1.0);
+            self.trim_at = None;
+            let monitors = platform::monitors();
+            let (mon, scale) = monitors.iter().find(|m| m.primary).map(|m| (m.work, m.scale)).unwrap_or((Rect::new(0, 0, 1280, 800), 1.0));
             let (w, h) = ((self.cfg.ui.window_size[0] * scale) as i32, (self.cfg.ui.window_size[1] * scale) as i32);
             let (x, y) = match self.cfg.ui.window_pos {
-                Some(p) if platform::monitors().iter().any(|m| m.work.contains(p[0] as i32 + 50, p[1] as i32 + 20)) => (p[0] as i32, p[1] as i32),
+                Some(p) if monitors.iter().any(|m| m.work.contains(p[0] as i32 + 50, p[1] as i32 + 20)) => (p[0] as i32, p[1] as i32),
                 _ => (mon.x + (mon.w - w) / 2, mon.y + (mon.h - h) / 2),
             };
-            platform::set_window_rect(self.root_hwnd, Rect::new(x, y, w.min(mon.w), h.min(mon.h)), false, true);
+            platform::set_tool_window(self.root_hwnd, false, Some(Rect::new(x, y, w.min(mon.w), h.min(mon.h))));
             self.parked = false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -398,8 +401,8 @@ impl App {
         match cmd {
             Cmd::Action(a, wf) => self.run_action(ctx, a, wf),
             Cmd::Hotkey(id) => {
-                if let Some(w) = self.cfg.workflows.iter().find(|w| w.id == id).cloned() {
-                    self.run_action(ctx, w.action, Some(id));
+                if let Some(action) = self.cfg.workflows.iter().find(|w| w.id == id).map(|w| w.action) {
+                    self.run_action(ctx, action, Some(id));
                 }
             }
             Cmd::Tray(c) => {
@@ -422,18 +425,14 @@ impl App {
             Cmd::Args(args) => self.handle_args(ctx, args),
             Cmd::Ui(req) => self.handle_ui_request(ctx, req),
             Cmd::Task(info) => {
+                if info.status != TaskStatus::Working {
+                    self.ui.cancels.lock().remove(&info.id);
+                }
                 if let Some(t) = self.tasks.iter_mut().find(|t| t.id == info.id) {
-                    if t.thumb.is_some() && info.thumb.as_ref().map(|a| Arc::ptr_eq(a, t.thumb.as_ref().unwrap())) != Some(true) {
-                        self.thumbs.remove(&info.id);
-                    }
                     *t = info;
                 } else {
                     self.tasks.insert(0, info);
-                    if self.tasks.len() > 200 {
-                        if let Some(old) = self.tasks.pop() {
-                            self.thumbs.remove(&old.id);
-                        }
-                    }
+                    self.tasks.truncate(200);
                 }
             }
             Cmd::Toast(t) => self.wins.add_toast(&self.cfg, t),
@@ -518,8 +517,7 @@ impl App {
     pub fn run_action(&mut self, ctx: &egui::Context, a: Action, wf: Option<u64>) {
         use overlay::Mode;
         use Action::*;
-        let ts = self.task_settings(wf);
-        let delay = ts.delay_s;
+        let delay = self.workflow_override(wf).and_then(|o| o.capture_delay).unwrap_or(self.cfg.capture.delay_s);
         match a {
             None => {}
             // ---------------- capture
@@ -615,7 +613,7 @@ impl App {
             // ---------------- upload
             FileUpload => {
                 let ui = self.ui.clone();
-                let (ts, hist) = (ts.clone(), self.history.clone());
+                let (ts, hist) = (self.task_settings(wf), self.history.clone());
                 std::thread::spawn(move || {
                     if let Some(files) = rfd::FileDialog::new().set_title(t("Upload files")).pick_files() {
                         for f in files {
@@ -767,7 +765,7 @@ impl App {
 
     fn delayed_capture(&mut self, delay: f32, wf: Option<u64>, f: impl FnOnce(bool) -> Result<RgbaImage, String> + Send + 'static) {
         let ui = self.ui.clone();
-        let cursor = self.task_settings(wf).show_cursor;
+        let cursor = self.capture_cursor(wf);
         let sound = self.cfg.general.play_sounds;
         std::thread::spawn(move || {
             if delay > 0.0 {
@@ -807,7 +805,7 @@ impl App {
         if self.overlay.is_some() {
             return;
         }
-        let cursor = self.task_settings(wf).show_cursor && mode.is_capture();
+        let cursor = mode.is_capture() && self.capture_cursor(wf);
         match overlay::Overlay::new(ctx, mode, wf, &self.cfg, cursor) {
             Ok(o) => self.overlay = Some(o),
             Err(e) => self.wins.add_toast(&self.cfg, Toast { title: t("Capture failed").into(), text: e, ..Default::default() }),
@@ -1075,7 +1073,7 @@ impl App {
         }
     }
 
-    fn tick_auto_capture(&mut self) {
+    fn tick_auto_capture(&mut self, ctx: &egui::Context) {
         let Some((last, count, rect)) = self.auto_capture else { return };
         let interval = Duration::from_secs_f32(self.cfg.capture.auto_capture_interval_s.max(1.0));
         if last.elapsed() >= interval {
@@ -1087,6 +1085,9 @@ impl App {
             let full = self.cfg.capture.auto_capture_fullscreen;
             self.auto_capture = Some((Instant::now(), count + 1, rect));
             self.delayed_capture(0.0, Option::None, move |cursor| if full { crate::capture::capture_fullscreen(cursor).map(|x| x.0) } else { crate::capture::capture_rect(rect, cursor) });
+            ctx.request_repaint_after(interval);
+        } else {
+            ctx.request_repaint_after(interval.saturating_sub(last.elapsed()));
         }
     }
 }
@@ -1128,16 +1129,14 @@ pub fn glob_match(pat: &str, name: &str) -> bool {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let hwnd = self.root(frame);
-        if self.first_frame {
-            self.first_frame = false;
-            if hwnd != 0 {
-                platform::set_tool_window(hwnd, self.start_hidden);
-            }
+        let startup_ready = self.startup_ready.take();
+        if startup_ready.is_some() {
             if self.start_hidden {
                 self.park(ctx);
+                self.start_hidden = false;
+            } else if hwnd != 0 {
+                platform::set_tool_window(hwnd, false, None);
             }
-            UI_READY.store(true, Ordering::Relaxed);
-            log::info(&format!("Startup to first frame: {} ms", self.boot.elapsed().as_millis()));
         }
         while let Ok(cmd) = self.rx.try_recv() {
             self.handle(ctx, cmd);
@@ -1231,18 +1230,29 @@ impl eframe::App for App {
             windows::recording_ui(self, ctx);
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        self.tick_auto_capture();
-        if self.auto_capture.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-        if self.tasks.iter().any(|t| t.status == TaskStatus::Working) {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
-            self.save_config();
-        }
+        self.tick_auto_capture(ctx);
         if self.cfg_dirty {
-            ctx.request_repaint_after(Duration::from_secs(2));
+            let remaining = Duration::from_secs(2).saturating_sub(self.last_save.elapsed());
+            if remaining.is_zero() {
+                self.save_config();
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if let Some(deadline) = self.trim_at {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.trim_at = None;
+                if self.recording.is_none() && self.editors.is_empty() {
+                    platform::trim_memory();
+                }
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if let Some(ready) = startup_ready {
+            let _ = ready.send(());
+            log::info(&format!("Startup to first frame: {} ms", self.boot.elapsed().as_millis()));
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::platform::{self, Rect};
 use image::RgbaImage;
 use parking_lot::Mutex;
 use std::ffi::c_void;
+use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -39,6 +40,10 @@ impl GdiSurface {
         unsafe {
             let screen = GetDC(HWND::default());
             let mem_dc = CreateCompatibleDC(screen);
+            if mem_dc.is_invalid() {
+                ReleaseDC(HWND::default(), screen);
+                return Err("CreateCompatibleDC failed".into());
+            }
             let mut bi = BITMAPINFO::default();
             bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bi.bmiHeader.biWidth = w;
@@ -47,8 +52,15 @@ impl GdiSurface {
             bi.bmiHeader.biBitCount = 32;
             bi.bmiHeader.biCompression = BI_RGB.0;
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).map_err(|e| format!("CreateDIBSection: {e}"))?;
+            let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
             ReleaseDC(HWND::default(), screen);
+            let bmp = match bmp {
+                Ok(bmp) => bmp,
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(format!("CreateDIBSection: {e}"));
+                }
+            };
             let old = SelectObject(mem_dc, bmp);
             Ok(GdiSurface { mem_dc, bmp, old, bits: bits as *mut u8, w, h })
         }
@@ -59,11 +71,17 @@ impl GdiSurface {
     }
 
     pub fn bgra(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4)
+        }
     }
 
     pub fn bgra_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, self.w as usize * self.h as usize * 4)
+        }
     }
 
     /// Copies the screen rectangle starting at (x, y) into the surface.
@@ -83,12 +101,24 @@ impl GdiSurface {
     }
 
     pub fn to_rgba(&self) -> RgbaImage {
-        let mut v = self.bgra().to_vec();
-        for p in v.chunks_exact_mut(4) {
-            p.swap(0, 2);
-            p[3] = 255;
+        self.rgba_region(Rect::new(0, 0, self.w, self.h))
+    }
+
+    fn rgba_region(&self, region: Rect) -> RgbaImage {
+        if region.is_empty() {
+            return RgbaImage::default();
         }
-        RgbaImage::from_raw(self.w as u32, self.h as u32, v).unwrap_or_default()
+        let stride = self.w as usize * 4;
+        let x = region.x as usize * 4;
+        let row_bytes = region.w as usize * 4;
+        let mut rgba = vec![0; row_bytes * region.h as usize];
+        let source = self.bgra().chunks_exact(stride).skip(region.y as usize);
+        for (src, dst) in source.zip(rgba.chunks_exact_mut(row_bytes)) {
+            for (p, out) in src[x..x + row_bytes].chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                out.copy_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+        }
+        RgbaImage::from_raw(region.w as u32, region.h as u32, rgba).unwrap_or_default()
     }
 }
 
@@ -173,8 +203,10 @@ pub fn capture_window(h: isize, client_only: bool, hidden_content: bool, transpa
             return Ok(img);
         }
     }
-    platform::activate_window(h);
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    if platform::foreground_window() != h {
+        platform::activate_window(h);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
     capture_rect(rect, cursor)
 }
 
@@ -195,34 +227,40 @@ fn print_window(h: isize, rect: Rect, client_only: bool) -> Result<RgbaImage, St
     if !ok {
         return Err("PrintWindow failed".into());
     }
-    let img = s.to_rgba();
     // all black => PrintWindow unsupported for this window
-    if img.as_raw().chunks_exact(4).step_by(97).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0) {
+    if s.bgra().chunks_exact(4).step_by(97).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0) {
         return Err("PrintWindow returned blank".into());
     }
     let _ = client_only;
     let c = rect.intersect(&full);
-    Ok(image::imageops::crop_imm(&img, (c.x - full.x) as u32, (c.y - full.y) as u32, c.w as u32, c.h as u32).to_image())
+    Ok(s.rgba_region(Rect::new(c.x - full.x, c.y - full.y, c.w, c.h)))
 }
 
 /// Window capture with real alpha: captures over a white and a black backdrop window.
 fn capture_window_transparent(h: isize, rect: Rect) -> Result<RgbaImage, String> {
     let pad = 40; // include the drop shadow
     let r = Rect::new(rect.x - pad, rect.y - pad, rect.w + pad * 2, rect.h + pad * 2);
+    let mut surface = GdiSurface::new(r.w, r.h)?;
     let backdrop = Backdrop::new(r, platform::hwnd(h))?;
     platform::activate_window(h);
     backdrop.set_color(0x00FF_FFFF);
     std::thread::sleep(std::time::Duration::from_millis(150));
-    let white = capture_rect(r, false)?;
+    if !surface.grab_screen(r.x, r.y) {
+        return Err("BitBlt failed".into());
+    }
+    let white = surface.to_rgba();
     backdrop.set_color(0);
     std::thread::sleep(std::time::Duration::from_millis(150));
-    let black = capture_rect(r, false)?;
+    if !surface.grab_screen(r.x, r.y) {
+        return Err("BitBlt failed".into());
+    }
+    let mut out = surface.to_rgba();
+    drop(surface);
     drop(backdrop);
-    let mut out = RgbaImage::new(r.w as u32, r.h as u32);
     let (mut minx, mut miny, mut maxx, mut maxy) = (r.w as u32, r.h as u32, 0u32, 0u32);
     for (x, y, p) in out.enumerate_pixels_mut() {
         let w = white.get_pixel(x, y);
-        let b = black.get_pixel(x, y);
+        let b = p.0;
         // alpha = 1 - (white - black) / 255, colour = black / alpha
         let diff = ((w[0] as i32 - b[0] as i32) + (w[1] as i32 - b[1] as i32) + (w[2] as i32 - b[2] as i32)) / 3;
         let a = (255 - diff).clamp(0, 255);
@@ -241,6 +279,9 @@ fn capture_window_transparent(h: isize, rect: Rect) -> Result<RgbaImage, String>
     }
     if maxx <= minx || maxy <= miny {
         return Err("transparent capture failed".into());
+    }
+    if minx == 0 && miny == 0 && maxx + 1 == out.width() && maxy + 1 == out.height() {
+        return Ok(out);
     }
     Ok(image::imageops::crop_imm(&out, minx, miny, maxx - minx + 1, maxy - miny + 1).to_image())
 }
@@ -284,16 +325,16 @@ impl Drop for Backdrop {
 
 // ------------------------------------------------------------------ cursor as RGBA (for DXGI path)
 
-pub struct CursorImage {
-    pub handle: isize,
-    pub img: RgbaImage,
-    pub hot: (i32, i32),
+struct CursorImage {
+    handle: isize,
+    img: Arc<RgbaImage>,
+    hot: (i32, i32),
 }
 
 static CURSOR_CACHE: Mutex<Option<CursorImage>> = Mutex::new(None);
 
 /// Current cursor bitmap (with alpha) and its screen position of the top-left corner.
-pub fn current_cursor() -> Option<(RgbaImage, i32, i32)> {
+fn current_cursor() -> Option<(Arc<RgbaImage>, i32, i32)> {
     unsafe {
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         if GetCursorInfo(&mut ci).is_err() || ci.flags.0 & CURSOR_SHOWING.0 == 0 {
@@ -331,7 +372,7 @@ pub fn current_cursor() -> Option<(RgbaImage, i32, i32)> {
                 let un = |c: u8| ((c as i32 * 255) / a).clamp(0, 255) as u8;
                 *p = image::Rgba([un(b[2]), un(b[1]), un(b[0]), a as u8]);
             }
-            *cache = Some(CursorImage { handle, img, hot: (ii.xHotspot as i32, ii.yHotspot as i32) });
+            *cache = Some(CursorImage { handle, img: Arc::new(img), hot: (ii.xHotspot as i32, ii.yHotspot as i32) });
         }
         let c = cache.as_ref()?;
         Some((c.img.clone(), ci.ptScreenPos.x - c.hot.0, ci.ptScreenPos.y - c.hot.1))
@@ -339,21 +380,26 @@ pub fn current_cursor() -> Option<(RgbaImage, i32, i32)> {
 }
 
 /// Alpha-blends the cursor into a BGRA buffer whose top-left is at screen (ox, oy).
-pub fn blend_cursor_bgra(buf: &mut [u8], w: i32, h: i32, ox: i32, oy: i32) {
-    let Some((img, cx, cy)) = current_cursor() else { return };
+fn blend_cursor_bgra(buf: &mut [u8], region: Rect, img: &RgbaImage, cx: i32, cy: i32) {
     for (x, y, p) in img.enumerate_pixels() {
         let a = p[3] as u32;
         if a == 0 {
             continue;
         }
-        let (bx, by) = (cx + x as i32 - ox, cy + y as i32 - oy);
-        if bx < 0 || by < 0 || bx >= w || by >= h {
+        let (bx, by) = (cx + x as i32 - region.x, cy + y as i32 - region.y);
+        if bx < 0 || by < 0 || bx >= region.w || by >= region.h {
             continue;
         }
-        let i = ((by * w + bx) * 4) as usize;
+        let i = (by as usize * region.w as usize + bx as usize) * 4;
         for (k, c) in [p[2], p[1], p[0]].iter().enumerate() {
             buf[i + k] = ((*c as u32 * a + buf[i + k] as u32 * (255 - a)) / 255) as u8;
         }
+    }
+}
+
+fn force_opaque(buf: &mut [u8]) {
+    for p in buf.chunks_exact_mut(4) {
+        p[3] = 255;
     }
 }
 
@@ -367,6 +413,10 @@ pub struct DxgiGrabber {
     staging: ID3D11Texture2D,
     out_rect: Rect,
     region: Rect,
+    clean: Vec<u8>,
+    composed: Vec<u8>,
+    cursor: Option<(Arc<RgbaImage>, i32, i32)>,
+    ready: bool,
 }
 
 unsafe impl Send for DxgiGrabber {}
@@ -396,7 +446,11 @@ impl DxgiGrabber {
                     let output1: IDXGIOutput1 = output.cast().map_err(|e| e.to_string())?;
                     let dup = output1.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
                     let staging = Self::make_staging(&device, region.w as u32, region.h as u32)?;
-                    return Ok(DxgiGrabber { device, ctx, dup, output: output1, staging, out_rect: or, region });
+                    return Ok(DxgiGrabber {
+                        device, ctx, dup, output: output1, staging, out_rect: or, region,
+                        clean: vec![0; region.w as usize * region.h as usize * 4],
+                        composed: Vec::new(), cursor: None, ready: false,
+                    });
                 }
             }
             Err("No single monitor contains this region (DXGI)".into())
@@ -428,8 +482,8 @@ impl DxgiGrabber {
         Ok(())
     }
 
-    /// Fills `buf` (BGRA, region size). Returns Ok(true) when a new desktop image arrived.
-    pub fn grab(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<bool, String> {
+    /// Updates the cursor-free pixels when a new desktop image arrives.
+    fn grab_desktop(&mut self, timeout_ms: u32) -> Result<bool, String> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
@@ -444,7 +498,7 @@ impl DxgiGrabber {
                 Err(e) => return Err(format!("AcquireNextFrame: {e}")),
             }
             let result = (|| -> Result<bool, String> {
-                if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                if self.ready && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
                     return Ok(false); // only the mouse moved
                 }
                 let tex: ID3D11Texture2D = res.ok_or("no resource")?.cast().map_err(|e| e.to_string())?;
@@ -461,9 +515,14 @@ impl DxgiGrabber {
                 self.ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| e.to_string())?;
                 let row = self.region.w as usize * 4;
                 let src = mapped.pData as *const u8;
-                for y in 0..self.region.h as usize {
-                    let s = std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row);
-                    buf[y * row..(y + 1) * row].copy_from_slice(s);
+                if mapped.RowPitch as usize == row {
+                    let s = std::slice::from_raw_parts(src, self.clean.len());
+                    self.clean.copy_from_slice(s);
+                } else {
+                    for (y, dst) in self.clean.chunks_exact_mut(row).enumerate() {
+                        let s = std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row);
+                        dst.copy_from_slice(s);
+                    }
                 }
                 self.ctx.Unmap(&self.staging, 0);
                 Ok(true)
@@ -472,19 +531,68 @@ impl DxgiGrabber {
             result
         }
     }
+
+    fn grab(&mut self, show_cursor: bool, timeout_ms: u32) -> Result<bool, String> {
+        let mut changed = self.grab_desktop(timeout_ms)?;
+        if !self.ready && !changed {
+            // A static desktop may not present a DXGI frame before the first tick.
+            let r = self.region;
+            let mut initial = GdiSurface::new(r.w, r.h)?;
+            if !initial.grab_screen(r.x, r.y) {
+                return Err("Initial desktop capture failed".into());
+            }
+            self.clean.copy_from_slice(initial.bgra());
+            changed = true;
+        }
+        if changed {
+            force_opaque(&mut self.clean);
+            self.ready = true;
+        }
+        let cursor = if show_cursor { current_cursor() } else { None }.filter(|(img, x, y)| {
+            !self.region.intersect(&Rect::new(*x, *y, img.width() as i32, img.height() as i32)).is_empty()
+        });
+        let cursor_changed = match (&self.cursor, &cursor) {
+            (None, None) => false,
+            (Some((previous, px, py)), Some((img, x, y))) => !Arc::ptr_eq(previous, img) || px != x || py != y,
+            _ => true,
+        };
+        if let Some((img, x, y)) = &cursor {
+            if changed || self.cursor.is_none() {
+                self.composed.clear();
+                self.composed.extend_from_slice(&self.clean);
+                blend_cursor_bgra(&mut self.composed, self.region, img, *x, *y);
+            } else if let Some((previous, px, py)) = self.cursor.as_ref().filter(|_| cursor_changed) {
+                // Restore only the old cursor's rows when the desktop pixels are unchanged.
+                let old = Rect::new(*px, *py, previous.width() as i32, previous.height() as i32).intersect(&self.region);
+                let stride = self.region.w as usize * 4;
+                let x0 = (old.x - self.region.x) as usize * 4;
+                let x1 = x0 + old.w as usize * 4;
+                for y in old.y..old.bottom() {
+                    let start = (y - self.region.y) as usize * stride;
+                    self.composed[start + x0..start + x1].copy_from_slice(&self.clean[start + x0..start + x1]);
+                }
+                blend_cursor_bgra(&mut self.composed, self.region, img, *x, *y);
+            }
+        }
+        self.cursor = cursor;
+        Ok(changed || cursor_changed)
+    }
 }
 
 /// Recording frame source: DXGI when possible, GDI otherwise.
 pub enum Grabber {
-    Dxgi(Box<DxgiGrabber>, Rect, Vec<u8>),
+    Dxgi(Box<DxgiGrabber>),
     Gdi(GdiSurface, Rect),
 }
 
 impl Grabber {
     pub fn new(region: Rect, prefer_dxgi: bool, force_gdi: bool) -> Result<Self, String> {
+        if region.is_empty() {
+            return Err("Empty capture area".into());
+        }
         if prefer_dxgi && !force_gdi {
             match DxgiGrabber::new(region) {
-                Ok(g) => return Ok(Grabber::Dxgi(Box::new(g), region, vec![0; (region.w * region.h * 4) as usize])),
+                Ok(g) => return Ok(Grabber::Dxgi(Box::new(g))),
                 Err(e) => crate::config::log::info(&format!("DXGI unavailable, using GDI: {e}")),
             }
         }
@@ -498,17 +606,10 @@ impl Grabber {
         }
     }
 
-    /// Captures into `buf` (BGRA, alpha forced to 255). Returns whether pixels may have changed.
-    pub fn grab(&mut self, buf: &mut [u8], cursor: bool, timeout_ms: u32) -> Result<bool, String> {
-        let changed = match self {
-            Grabber::Dxgi(g, r, clean) => {
-                let c = g.grab(clean, timeout_ms)?;
-                buf.copy_from_slice(clean);
-                if cursor {
-                    blend_cursor_bgra(buf, r.w, r.h, r.x, r.y);
-                }
-                c || cursor
-            }
+    /// Updates the captured BGRA frame and reports whether its pixels may have changed.
+    pub fn grab(&mut self, cursor: bool, timeout_ms: u32) -> Result<bool, String> {
+        match self {
+            Grabber::Dxgi(g) => g.grab(cursor, timeout_ms),
             Grabber::Gdi(s, r) => {
                 if !s.grab_screen(r.x, r.y) {
                     return Err("BitBlt failed".into());
@@ -516,14 +617,18 @@ impl Grabber {
                 if cursor {
                     draw_cursor_gdi(s.dc(), r.x, r.y);
                 }
-                buf.copy_from_slice(s.bgra());
-                true
+                force_opaque(s.bgra_mut());
+                Ok(true)
             }
-        };
-        for p in buf.chunks_exact_mut(4) {
-            p[3] = 255;
         }
-        Ok(changed)
+    }
+
+    pub fn frame(&self) -> &[u8] {
+        match self {
+            Grabber::Dxgi(g) if g.cursor.is_some() => &g.composed,
+            Grabber::Dxgi(g) => &g.clean,
+            Grabber::Gdi(s, _) => s.bgra(),
+        }
     }
 }
 
@@ -534,12 +639,12 @@ mod dxgi_test {
     fn dxgi_screenshot() {
         let m = crate::platform::monitors().into_iter().find(|m| m.primary).unwrap();
         let mut g = super::Grabber::new(m.rect, true, false).unwrap();
-        let mut buf = vec![0u8; (m.rect.w * m.rect.h * 4) as usize];
         for _ in 0..30 {
-            if g.grab(&mut buf, false, 100).unwrap_or(false) {
+            if g.grab(false, 100).unwrap_or(false) {
                 break;
             }
         }
+        let mut buf = g.frame().to_vec();
         for p in buf.chunks_exact_mut(4) {
             p.swap(0, 2);
         }

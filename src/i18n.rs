@@ -6,17 +6,26 @@
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub struct Lang {
     pub code: &'static str,
     pub name: &'static str,
     pub rtl: bool,
     data: &'static str,
+    translations: OnceLock<HashMap<String, String>>,
 }
 
 macro_rules! langs {
     ($(($code:expr, $name:expr, $rtl:expr)),* $(,)?) => {
-        pub const LANGUAGES: &[Lang] = &[$(Lang { code: $code, name: $name, rtl: $rtl, data: include_str!(concat!("../lang/", $code, ".json")) }),*];
+        static LANGS: [Lang; [$($code),*].len()] = [$(Lang {
+            code: $code,
+            name: $name,
+            rtl: $rtl,
+            data: include_str!(concat!("../lang/", $code, ".json")),
+            translations: OnceLock::new(),
+        }),*];
+        pub static LANGUAGES: &[Lang] = &LANGS;
     };
 }
 
@@ -48,17 +57,15 @@ langs!(
     ("lol", "LOLCAT (Kitteh Speek)", false),
 );
 
-static TABLE: RwLock<Option<HashMap<&'static str, &'static str>>> = RwLock::new(None);
-static CURRENT: RwLock<&'static str> = RwLock::new("en");
+static CURRENT: RwLock<Option<&'static Lang>> = RwLock::new(None);
 
 /// Translates an English UI string into the current language.
 pub fn t(s: &'static str) -> &'static str {
-    if let Some(map) = TABLE.read().as_ref() {
-        if let Some(v) = map.get(s) {
-            return v;
-        }
-    }
-    s
+    let active = *CURRENT.read();
+    active
+        .and_then(|lang| lang.translations.get())
+        .and_then(|map| map.get(s))
+        .map_or(s, String::as_str)
 }
 
 /// Translate + format with `{0}`, `{1}` placeholders.
@@ -71,7 +78,7 @@ pub fn tf(s: &'static str, args: &[&str]) -> String {
 }
 
 pub fn current() -> &'static str {
-    *CURRENT.read()
+    CURRENT.read().map_or("en", |lang| lang.code)
 }
 
 pub fn lang(code: &str) -> Option<&'static Lang> {
@@ -108,20 +115,19 @@ fn sys_locale() -> String {
 pub fn set_language(code: &str) -> &'static str {
     let code = if code.is_empty() || code == "auto" { system_language() } else { code };
     let Some(l) = lang(code) else { return set_language("en") };
-    let mut map = HashMap::new();
     if l.code != "en" {
-        if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(l.data) {
-            for (k, v) in parsed {
-                if v.trim().is_empty() {
-                    continue;
+        l.translations.get_or_init(|| {
+            let mut map = serde_json::from_str::<HashMap<String, String>>(l.data).unwrap_or_default();
+            map.retain(|_, value| !value.trim().is_empty());
+            if l.rtl {
+                for value in map.values_mut() {
+                    *value = visual_order(value, l.code != "he");
                 }
-                let v = if l.rtl { visual_order(&v, l.code != "he") } else { v };
-                map.insert(&*Box::leak(k.into_boxed_str()), &*Box::leak(v.into_boxed_str()));
             }
-        }
+            map
+        });
     }
-    *TABLE.write() = Some(map);
-    *CURRENT.write() = l.code;
+    *CURRENT.write() = Some(l);
     l.code
 }
 

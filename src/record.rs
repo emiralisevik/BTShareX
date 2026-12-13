@@ -14,7 +14,7 @@ use crate::capture::Grabber;
 use crate::codec::btv;
 use crate::config::{log, CaptureSource, RecordOutput, RecordSettings, VideoCodec};
 use crate::platform::{self, Rect, CREATE_NO_WINDOW};
-use crossbeam_channel::{bounded, TrySendError};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -201,17 +201,21 @@ fn timer_end() {
     }
 }
 
-fn draw_click(buf: &mut [u8], r: &Rect) {
-    if !platform::key_down(0x01) && !platform::key_down(0x02) {
-        return;
+fn active_click(r: Rect) -> Option<(i32, i32, [u8; 3])> {
+    let left = platform::key_down(0x01);
+    if !left && !platform::key_down(0x02) {
+        return None;
     }
     let (cx, cy) = platform::cursor_pos();
-    let (cx, cy) = (cx - r.x, cy - r.y);
-    let color = if platform::key_down(0x01) { [0u8, 200, 255] } else { [255u8, 120, 0] };
-    for dy in -22i32..=22 {
-        for dx in -22i32..=22 {
-            let d = ((dx * dx + dy * dy) as f32).sqrt();
-            if !(16.0..=21.0).contains(&d) {
+    let ring = Rect::new(cx - 21, cy - 21, 43, 43);
+    let color = if left { [0, 200, 255] } else { [255, 120, 0] };
+    (!r.intersect(&ring).is_empty()).then_some((cx - r.x, cy - r.y, color))
+}
+
+fn draw_click(buf: &mut [u8], r: Rect, (cx, cy, color): (i32, i32, [u8; 3])) {
+    for dy in -21..=21 {
+        for dx in -21..=21 {
+            if !(16 * 16..=21 * 21).contains(&(dx * dx + dy * dy)) {
                 continue;
             }
             let (x, y) = (cx + dx, cy + dy);
@@ -226,13 +230,68 @@ fn draw_click(buf: &mut [u8], r: &Rect) {
     }
 }
 
-/// Runs the frame clock; calls `sink` with (bgra, ts_us). Returns when stopped/aborted/limit.
-fn capture_loop(req: &RecordRequest, fps: u32, ctl: &RecControl, mut sink: impl FnMut(&[u8], u64) -> bool) -> Result<(), String> {
+enum FrameDelivery {
+    Accepted,
+    Dropped,
+    Closed,
+}
+
+struct CapturedFrame {
+    pixels: Vec<u8>,
+    revision: u64,
+    recycle: Sender<Vec<u8>>,
+}
+
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        let _ = self.recycle.try_send(std::mem::take(&mut self.pixels));
+    }
+}
+
+fn frame_queue(r: Rect, max_frames: usize) -> (
+    Receiver<(Arc<CapturedFrame>, u64)>,
+    impl FnMut(&[u8], u64, bool) -> FrameDelivery,
+) {
+    const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+    let frame_bytes = r.area().saturating_mul(4).max(1) as usize;
+    // Keep room for brief encoder stalls without queuing hundreds of MiB at 4K.
+    let (tx, rx) = bounded(max_frames.min((QUEUE_BYTES / frame_bytes).max(4)));
+    let (recycle, recycled) = bounded::<Vec<u8>>(2);
+    let mut latest: Option<Arc<CapturedFrame>> = None;
+    let mut needs_pixels = true;
+    let mut revision = 0;
+    let send = move |pixels: &[u8], ts, changed| {
+        needs_pixels |= changed;
+        if tx.is_full() {
+            return FrameDelivery::Dropped;
+        }
+        if needs_pixels {
+            let mut buffer = recycled.try_recv().unwrap_or_default();
+            buffer.clear();
+            buffer.extend_from_slice(pixels);
+            revision += 1;
+            latest = Some(Arc::new(CapturedFrame { pixels: buffer, revision, recycle: recycle.clone() }));
+            needs_pixels = false;
+        }
+        let frame = latest.as_ref().expect("first frame initializes the queue");
+        match tx.try_send((Arc::clone(frame), ts)) {
+            Ok(()) => FrameDelivery::Accepted,
+            Err(TrySendError::Full(_)) => FrameDelivery::Dropped,
+            Err(TrySendError::Disconnected(_)) => FrameDelivery::Closed,
+        }
+    };
+    (rx, send)
+}
+
+/// Runs the frame clock with BGRA pixels, timestamps, and a change flag.
+fn capture_loop(req: &RecordRequest, fps: u32, ctl: &RecControl, mut sink: impl FnMut(&[u8], u64, bool) -> FrameDelivery) -> Result<(), String> {
     let r = req.region;
     let s = &req.settings;
     let mut grab = Grabber::new(r, s.source != CaptureSource::Gdi, s.source == CaptureSource::Gdi)?;
     log::info(&format!("Recording {}x{} @ {} fps using {}", r.w, r.h, fps, grab.name()));
-    let mut buf = vec![0u8; (r.w * r.h * 4) as usize];
+    let mut click_pixels = Vec::new();
+    let mut last_click = None;
+    let mut last_capture_error = None;
     let frame = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
     let start = Instant::now();
     let mut paused_total = Duration::ZERO;
@@ -240,7 +299,6 @@ fn capture_loop(req: &RecordRequest, fps: u32, ctl: &RecControl, mut sink: impl 
     let limit = if s.duration_limit_s > 0.0 { Some(Duration::from_secs_f32(s.duration_limit_s)) } else { None };
     timer_begin();
     let result = (|| {
-        let mut first = true;
         loop {
             if ctl.stop.load(Ordering::Relaxed) || ctl.abort.load(Ordering::Relaxed) {
                 break;
@@ -271,26 +329,36 @@ fn capture_loop(req: &RecordRequest, fps: u32, ctl: &RecControl, mut sink: impl 
                     break;
                 }
             }
-            let _ = grab.grab(&mut buf, s.show_cursor, 0).map_err(|e| log::warn(&e));
-            if first {
-                // DXGI delivers nothing until the screen changes: force a full first frame via GDI
-                if let Grabber::Dxgi(..) = grab {
-                    if let Ok(img) = crate::capture::capture_rect(r, s.show_cursor) {
-                        for (d, sp) in buf.chunks_exact_mut(4).zip(img.pixels()) {
-                            d.copy_from_slice(&[sp[2], sp[1], sp[0], 255]);
-                        }
-                    }
+            let changed = match grab.grab(s.show_cursor, 0) {
+                Ok(changed) => {
+                    last_capture_error = None;
+                    changed
                 }
-                first = false;
-            }
-            if s.show_click_effects {
-                draw_click(&mut buf, &r);
+                Err(e) => {
+                    if last_capture_error.as_ref() != Some(&e) {
+                        log::warn(&e);
+                        last_capture_error = Some(e);
+                    }
+                    false
+                }
+            };
+            let click = if s.show_click_effects { active_click(r) } else { None };
+            let changed = changed || click != last_click;
+            last_click = click;
+            let mut pixels = grab.frame();
+            if let Some(click) = click {
+                if changed {
+                    click_pixels.clear();
+                    click_pixels.extend_from_slice(pixels);
+                    draw_click(&mut click_pixels, r, click);
+                }
+                pixels = &click_pixels;
             }
             ctl.elapsed_ms.store(elapsed.as_millis() as u64, Ordering::Relaxed);
-            if sink(&buf, elapsed.as_micros() as u64) {
-                ctl.frames.fetch_add(1, Ordering::Relaxed);
-            } else {
-                ctl.dropped.fetch_add(1, Ordering::Relaxed);
+            match sink(pixels, elapsed.as_micros() as u64, changed) {
+                FrameDelivery::Accepted => { ctl.frames.fetch_add(1, Ordering::Relaxed); }
+                FrameDelivery::Dropped => { ctl.dropped.fetch_add(1, Ordering::Relaxed); }
+                FrameDelivery::Closed => break,
             }
         }
         Ok(())
@@ -308,7 +376,7 @@ fn record_mp4_native(req: &RecordRequest, out: &Path, ctl: &Arc<RecControl>) -> 
     let fps = s.fps.clamp(5, 120);
     let (w, h) = (r.w as u32, r.h as u32);
     let bitrate = crate::mfenc::bitrate_for(w, h, fps, s.quality_preset);
-    let (tx, rx) = bounded::<(Vec<u8>, u64)>(fps.clamp(4, 30) as usize);
+    let (rx, send) = frame_queue(r, fps.clamp(4, 30) as usize);
     let out_p = out.to_path_buf();
     let c2 = ctl.clone();
     let enc = std::thread::Builder::new()
@@ -332,10 +400,15 @@ fn record_mp4_native(req: &RecordRequest, out: &Path, ctl: &Arc<RecControl>) -> 
             let mut wr = crate::mfenc::Mp4Writer::create(&out_p, w, h, fps, bitrate, afmt)?;
             let mut mixer = wr.audio_format().map(|(rate, ch)| crate::mfenc::AudioMixer::new(rate, ch, &caps.iter().map(|c| (c.rate, c.channels)).collect::<Vec<_>>()));
             loop {
-                match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok((frame, ts)) => wr.write_video(&frame, ts)?,
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                let frame = if caps.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(Duration::from_millis(20))
+                };
+                match frame {
+                    Ok((frame, ts)) => wr.write_video(&frame.pixels, ts)?,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let paused = c2.pause.load(Ordering::Relaxed);
                 for (i, c) in caps.iter().enumerate() {
@@ -357,8 +430,7 @@ fn record_mp4_native(req: &RecordRequest, out: &Path, ctl: &Arc<RecControl>) -> 
             wr.finish()
         })
         .map_err(|e| e.to_string())?;
-    let res = capture_loop(req, fps, ctl, |buf, ts| tx.try_send((buf.to_vec(), ts)).is_ok());
-    drop(tx);
+    let res = capture_loop(req, fps, ctl, send);
     let r2 = enc.join().map_err(|_| "encoder thread panicked".to_string())?;
     res?;
     r2
@@ -409,22 +481,19 @@ pub fn export_btv_to_mp4(btv_path: &Path, out: &Path, s: &RecordSettings, progre
 fn record_btv(req: &RecordRequest, fps: u32, out: &Path, ctl: &RecControl, audio_tag: &str) -> Result<(), String> {
     let r = req.region;
     let audio = start_audio(&req.settings, audio_tag);
-    let (tx, rx) = bounded::<(Vec<u8>, u64)>(fps.clamp(4, 30) as usize);
+    let (rx, send) = frame_queue(r, fps.clamp(4, 30) as usize);
     let out_p = out.to_path_buf();
     let (w, h) = (r.w as u32, r.h as u32);
     let enc = std::thread::spawn(move || -> Result<btv::Writer, String> {
         let mut wr = btv::Writer::create(&out_p, btv::Header { width: w, height: h, fps_hint: fps as f32 }, &[]).map_err(|e| e.to_string())?;
+        let mut last_revision = 0;
         for (frame, ts) in rx {
-            wr.write_frame(&frame, ts).map_err(|e| e.to_string())?;
+            wr.write_captured_frame(&frame.pixels, ts, frame.revision != last_revision).map_err(|e| e.to_string())?;
+            last_revision = frame.revision;
         }
         Ok(wr)
     });
-    let res = capture_loop(req, fps, ctl, |buf, ts| match tx.try_send((buf.to_vec(), ts)) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) => false,
-        Err(TrySendError::Disconnected(_)) => false,
-    });
-    drop(tx);
+    let res = capture_loop(req, fps, ctl, send);
     let wavs = finish_audio(audio);
     let wr = enc.join().map_err(|_| "encoder thread panicked".to_string())??;
     res?;
@@ -568,19 +637,17 @@ fn record_ffmpeg(req: &RecordRequest, ff: &Path, out: &Path, ctl: &RecControl) -
         }
         _ => {
             let mut child = ffmpeg_pipe_cmd(ff, r.w, r.h, s.fps, s, &video_tmp, webm).spawn().map_err(|e| format!("Cannot start FFmpeg: {e}"))?;
-            let stdin = child.stdin.take().ok_or("no ffmpeg stdin")?;
-            let (tx, rx) = bounded::<Vec<u8>>(6);
+            let mut stdin = child.stdin.take().ok_or("no ffmpeg stdin")?;
+            let (rx, send) = frame_queue(r, 6);
             let writer = std::thread::spawn(move || {
-                let mut stdin = std::io::BufWriter::with_capacity(1 << 22, stdin);
-                for f in rx {
-                    if stdin.write_all(&f).is_err() {
+                for (frame, _) in rx {
+                    if stdin.write_all(&frame.pixels).is_err() {
                         return false;
                     }
                 }
                 stdin.flush().is_ok()
             });
-            let res = capture_loop(req, s.fps, ctl, |buf, _| tx.try_send(buf.to_vec()).is_ok());
-            drop(tx);
+            let res = capture_loop(req, s.fps, ctl, send);
             let _ = writer.join();
             let w = wait_ffmpeg(child, "encoding");
             res?;
@@ -822,7 +889,7 @@ pub struct InstantReplay {
 }
 
 struct ReplayBuf {
-    frames: VecDeque<(u64, bool, Vec<u8>)>,
+    frames: VecDeque<(u64, bool, Arc<Vec<u8>>)>,
     bytes: usize,
 }
 
@@ -836,13 +903,11 @@ impl InstantReplay {
             .name("instant-replay".into())
             .spawn(move || {
                 let Ok(mut grab) = Grabber::new(r, true, false) else { return };
-                let mut cur = vec![0u8; (r.w * r.h * 4) as usize];
-                if let Ok(img) = crate::capture::capture_rect(r, cursor) {
-                    for (d, sp) in cur.chunks_exact_mut(4).zip(img.pixels()) {
-                        d.copy_from_slice(&[sp[2], sp[1], sp[0], 255]);
-                    }
-                }
-                let mut prev: Option<Vec<u8>> = None;
+                let (w, h) = (r.w as usize, r.h as usize);
+                let unchanged = Arc::new(btv::encode_unchanged_frame(w, h));
+                let mut prev = Vec::new();
+                let mut key_data = None;
+                let mut changed_since_key = false;
                 let frame = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
                 let start = Instant::now();
                 let mut last_key = 0u64;
@@ -850,13 +915,24 @@ impl InstantReplay {
                 timer_begin();
                 while !st.load(Ordering::Relaxed) {
                     let t0 = Instant::now();
-                    let _ = grab.grab(&mut cur, cursor, 0);
+                    let updated = grab.grab(cursor, 0).unwrap_or(false);
+                    let cur = grab.frame();
+                    let changed = prev.is_empty() || (updated && cur != prev);
                     let ts = start.elapsed().as_micros() as u64;
-                    let key = prev.is_none() || ts - last_key > 2_000_000;
-                    let (data, _) = btv::encode_frame(r.w as usize, r.h as usize, &cur, if key { None } else { prev.as_deref() });
-                    if key {
+                    let key = key_data.is_none() || ts - last_key > 2_000_000;
+                    changed_since_key |= changed;
+                    let data = if key {
+                        if changed_since_key {
+                            key_data = Some(Arc::new(btv::encode_frame(w, h, cur, None).0));
+                        }
                         last_key = ts;
-                    }
+                        changed_since_key = false;
+                        Arc::clone(key_data.as_ref().expect("first frame initializes the replay"))
+                    } else if changed {
+                        Arc::new(btv::encode_frame(w, h, cur, Some(&prev)).0)
+                    } else {
+                        Arc::clone(&unchanged)
+                    };
                     {
                         let mut b = bf.lock();
                         b.bytes += data.len();
@@ -876,9 +952,9 @@ impl InstantReplay {
                             }
                         }
                     }
-                    match &mut prev {
-                        Some(p) => p.copy_from_slice(&cur),
-                        None => prev = Some(cur.clone()),
+                    if changed {
+                        prev.clear();
+                        prev.extend_from_slice(cur);
                     }
                     let el = t0.elapsed();
                     if el < frame {
@@ -897,7 +973,7 @@ impl InstantReplay {
 
     /// Writes the buffered seconds to a BTV file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let frames: Vec<(u64, bool, Vec<u8>)> = self.buffer.lock().frames.iter().cloned().collect();
+        let frames: Vec<_> = self.buffer.lock().frames.iter().cloned().collect();
         let first = frames.iter().position(|f| f.1).ok_or("Replay buffer is empty")?;
         let t0 = frames[first].0;
         let mut wr = btv::Writer::create(path, btv::Header { width: self.region.w as u32, height: self.region.h as u32, fps_hint: self.fps as f32 }, &[]).map_err(|e| e.to_string())?;
@@ -915,5 +991,28 @@ impl Drop for InstantReplay {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_queue_shares_repeats_and_retries_dropped_changes() {
+        let (rx, mut send) = frame_queue(Rect::new(0, 0, 1, 1), 1);
+        let first = [1, 2, 3, 255];
+        let changed = [4, 5, 6, 255];
+        assert!(matches!(send(&first, 0, true), FrameDelivery::Accepted));
+        let (a, _) = rx.try_recv().unwrap();
+        assert!(matches!(send(&first, 1, false), FrameDelivery::Accepted));
+        assert!(matches!(send(&changed, 2, true), FrameDelivery::Dropped));
+        let (b, ts) = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(ts, 1);
+        assert!(matches!(send(&changed, 3, false), FrameDelivery::Accepted));
+        let (c, ts) = rx.try_recv().unwrap();
+        assert_eq!(c.pixels, changed);
+        assert_eq!(ts, 3);
     }
 }

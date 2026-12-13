@@ -333,7 +333,6 @@ fn finish(job: &mut JobCtx) {
 /// Runs all after-capture tasks for an image.
 pub fn run_image_job(mut job: JobCtx, mut img: RgbaImage, meta: CaptureMeta) {
     let mut ts = job.ts.clone();
-    job.info.thumb = Some(Arc::new(make_thumb(&img, 256)));
     job.info.kind = "Image".into();
     job.update();
     // quick task menu / after capture window can replace the task list
@@ -365,7 +364,7 @@ pub fn run_image_job(mut job: JobCtx, mut img: RgbaImage, meta: CaptureMeta) {
     let mut animated: Option<Vec<u8>> = None;
     if ts.has(AC::AnnotateImage) {
         job.status(t("Editing..."));
-        match job.ui.ask(|reply| UiRequest::Edit { img: img.clone(), title: meta.window_title.clone(), reply }) {
+        match job.ui.ask(|reply| UiRequest::Edit { img, title: meta.window_title.clone(), reply }) {
             Some(Some(out)) => {
                 if out.action == EditorAction::Cancel {
                     return cancel_job(job);
@@ -390,8 +389,6 @@ pub fn run_image_job(mut job: JobCtx, mut img: RgbaImage, meta: CaptureMeta) {
                         }
                     }
                 }
-                job.info.thumb = Some(Arc::new(make_thumb(&img, 256)));
-                job.update();
             }
             _ => return cancel_job(job),
         }
@@ -554,7 +551,7 @@ pub fn run_image_job(mut job: JobCtx, mut img: RgbaImage, meta: CaptureMeta) {
             String::new()
         };
         if !text.is_empty() {
-            job.ui.toast(super::Toast { title: t("Screenshot captured").into(), text, file: file.clone(), thumb: Some(make_thumb(&img, 256)), image: Some(Arc::new(img.clone())), ..Default::default() });
+            job.ui.toast(super::Toast { title: t("Screenshot captured").into(), text, file: file.clone(), thumb: Some(make_thumb(&img, 256)), image: Some(Arc::new(img)), ..Default::default() });
         }
         if ts.has(AC::DeleteFile) {
             if let Some(f) = &file {
@@ -581,11 +578,6 @@ pub fn run_file_job(mut job: JobCtx, path: PathBuf, after_recording: bool) {
     job.info.kind = if crate::codec::is_video_ext(path.extension().and_then(|e| e.to_str()).unwrap_or("")) { "Video".into() } else { "File".into() };
     job.info.file = Some(path.clone());
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-    if crate::codec::is_image_ext(&ext) {
-        if let Ok(img) = crate::codec::load_image(&path) {
-            job.info.thumb = Some(Arc::new(make_thumb(&img, 256)));
-        }
-    }
     job.update();
     let mut path = path;
     if after_recording {
@@ -619,9 +611,15 @@ pub fn run_file_job(mut job: JobCtx, path: PathBuf, after_recording: bool) {
             _ => return cancel_job(job),
         }
     }
-    let thumb = job.info.thumb.as_ref().map(|t| (**t).clone());
     match do_upload(&mut job, &path, &dest) {
-        Ok(r) => after_upload(&mut job, r, Some(&path), &dest, thumb, (0, 0)),
+        Ok(r) => {
+            let thumb = if crate::codec::is_image_ext(&ext) {
+                crate::codec::load_image(&path).ok().map(|img| make_thumb(&img, 256))
+            } else {
+                None
+            };
+            after_upload(&mut job, r, Some(&path), &dest, thumb, (0, 0));
+        }
         Err(e) => return job.fail(&tf("Upload to {0} failed: {1}", &[&dest, &e])),
     }
     finish(&mut job);

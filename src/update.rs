@@ -8,7 +8,7 @@
 use crate::app::{Toast, UiHandle};
 use crate::config::log;
 use crate::i18n::{t, tf};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ const ASSET: &str = "BTShareX.exe.gz";
 pub static AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Removes the previous version left behind by an update.
-pub fn cleanup() {
+fn cleanup() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
         let _ = std::fs::remove_file(exe.with_extension("exe.new"));
@@ -31,6 +31,7 @@ pub fn spawn(ui: UiHandle, enabled: impl Fn() -> bool + Send + 'static) {
     std::thread::Builder::new()
         .name("updater".into())
         .spawn(move || {
+            cleanup();
             std::thread::sleep(Duration::from_secs(20));
             loop {
                 if enabled() {
@@ -67,12 +68,25 @@ fn check_and_install() -> Result<Option<String>, String> {
     let old = exe.with_extension("exe.old");
     // download and unpack
     let resp = c.get(&url).send().and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(resp).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() < 1_000_000 || !bytes.starts_with(b"MZ") {
+    let mut decoder = flate2::read::GzDecoder::new(resp);
+    let mut signature = [0u8; 2];
+    decoder.read_exact(&mut signature).map_err(|e| e.to_string())?;
+    if &signature != b"MZ" {
         return Err("downloaded file is not a Windows program".into());
     }
-    std::fs::write(&new, &bytes).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(&signature)?;
+        let bytes = io::copy(&mut decoder, &mut file)? + signature.len() as u64;
+        if bytes < 1_000_000 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "downloaded file is not a Windows program"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&new);
+        return Err(e.to_string());
+    }
     swap(&exe, &new, &old)?;
     Ok(Some(tag))
 }

@@ -64,7 +64,7 @@ pub struct ToastWin {
     hovered_until: Instant,
     duration: f32,
     title: String,
-    placed: bool,
+    placement: Option<(isize, u8)>,
 }
 
 // ------------------------------------------------------------------ text / input / dialogs
@@ -405,7 +405,7 @@ impl Windows {
             return;
         }
         let id = rand::random();
-        self.toasts.push(ToastWin { id, data: t, tex: None, created: Instant::now(), hovered_until: Instant::now(), duration: cfg.general.toast_duration_s.clamp(1.0, 30.0), title: format!("BTShareX Notification {id}"), placed: false });
+        self.toasts.push(ToastWin { id, data: t, tex: None, created: Instant::now(), hovered_until: Instant::now(), duration: cfg.general.toast_duration_s.clamp(1.0, 30.0), title: format!("BTShareX Notification {id}"), placement: None });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -463,12 +463,15 @@ impl Windows {
     // ------------------------------------------------------------------ pins
 
     fn show_pins(&mut self, ctx: &egui::Context, app: &mut App) {
-        let cfg = app.cfg.tools.clone();
+        if self.pins.is_empty() {
+            return;
+        }
+        let s = primary_scale();
+        let (top_most, border) = (app.cfg.tools.pin_top_most, app.cfg.tools.pin_border);
         for pin in &mut self.pins {
-            let s = primary_scale();
             let size = [(pin.img.width() as f32 * pin.zoom / s).max(16.0), (pin.img.height() as f32 * pin.zoom / s).max(16.0)];
             let builder = ViewportBuilder::default().with_title(pin.title.clone()).with_decorations(false).with_taskbar(false).with_resizable(false).with_position(pin.pos).with_inner_size(size).with_always_on_top();
-            let builder = if cfg.pin_top_most { builder } else { builder.with_window_level(egui::WindowLevel::Normal) };
+            let builder = if top_most { builder } else { builder.with_window_level(egui::WindowLevel::Normal) };
             let mut action: Option<&str> = None;
             ctx.show_viewport_immediate(ViewportId::from_hash_of(&pin.title), builder, |ctx, _| {
                 let tex = pin.tex.get_or_insert_with(|| tex_from(ctx, &pin.title, &pin.img)).clone();
@@ -480,7 +483,7 @@ impl Windows {
                     let r = ui.max_rect();
                     let resp = ui.allocate_rect(r, egui::Sense::click_and_drag());
                     ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    if cfg.pin_border {
+                    if border {
                         ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0, super::theme::accent().gamma_multiply(if resp.hovered() { 1.0 } else { 0.5 })), egui::StrokeKind::Inside);
                     }
                     if resp.drag_started() {
@@ -569,15 +572,12 @@ impl Windows {
         }
         use super::icons::Ic;
         let tk = super::theme::tokens(ctx);
-        let work = platform::monitors().into_iter().find(|m| m.primary).map(|m| m.work).unwrap_or(Rect::new(0, 0, 1920, 1040));
-        let s = primary_scale();
+        let (work, s) = platform::monitors().into_iter().find(|m| m.primary).map(|m| (m.work, m.scale)).unwrap_or((Rect::new(0, 0, 1920, 1040), 1.0));
         let w = 372.0;
-        let n = self.toasts.len();
         let mut remove: Vec<u64> = Vec::new();
         let mut y_cursor = (work.bottom() as f32 / s) - 12.0;
-        for (i, toast) in self.toasts.iter_mut().enumerate().rev() {
-            let _ = i;
-            let has_img = toast.data.thumb.is_some();
+        for toast in self.toasts.iter_mut().rev() {
+            let has_img = toast.tex.is_some() || toast.data.thumb.is_some();
             let h = if has_img { 236.0 } else { 96.0 };
             y_cursor -= h;
             let (x, y) = ((work.right() as f32 / s) - w - 12.0, y_cursor);
@@ -587,27 +587,16 @@ impl Windows {
             let mut close = false;
             let age = toast.created.elapsed().as_secs_f32();
             let life = toast.duration;
-            let hovering = toast.hovered_until > Instant::now();
+            let mut hovering = toast.hovered_until > Instant::now();
             ctx.show_viewport_immediate(ViewportId::from_hash_of(&toast.title), builder, |ctx, _| {
-                // fade in / out (layered window alpha), hidden from screen captures
-                if let Some(hw) = platform::find_window_exact(&toast.title) {
-                    if !toast.placed {
-                        platform::set_exclude_from_capture(hw, true);
-                        toast.placed = true;
-                    }
-                    let fade_in = (age / 0.18).clamp(0.0, 1.0);
-                    let fade_out = if hovering { 1.0 } else { ((life - age) / 0.35).clamp(0.0, 1.0) };
-                    platform::set_window_opacity(hw, (fade_in.min(fade_out) * 255.0) as u8);
-                }
-                if toast.tex.is_none() {
-                    if let Some(th) = &toast.data.thumb {
-                        toast.tex = Some(tex_from(ctx, &toast.title, th));
-                    }
+                if let Some(th) = toast.data.thumb.take() {
+                    toast.tex = Some(tex_from(ctx, &toast.title, &th));
                 }
                 egui::CentralPanel::default().frame(egui::Frame::default().fill(tk.surface).stroke(egui::Stroke::new(1.0, tk.border)).inner_margin(10)).show(ctx, |ui| {
                     let card = ui.interact(ui.max_rect(), egui::Id::new(("toast", toast.id)), egui::Sense::click());
                     if card.hovered() || ui.rect_contains_pointer(ui.max_rect()) {
                         toast.hovered_until = Instant::now() + Duration::from_millis(900);
+                        hovering = true;
                     }
                     // header: status dot, title, close
                     ui.horizontal(|ui| {
@@ -689,6 +678,19 @@ impl Windows {
                         click = Some(app.cfg.general.toast_click);
                     }
                 });
+                // Fade the layered window and keep it out of captures.
+                if let Some(hw) = platform::find_window_exact(&toast.title) {
+                    if toast.placement.map(|(handle, _)| handle) != Some(hw) {
+                        platform::set_exclude_from_capture(hw, true);
+                    }
+                    let fade_in = (age / 0.18).clamp(0.0, 1.0);
+                    let fade_out = if hovering { 1.0 } else { ((life - age) / 0.35).clamp(0.0, 1.0) };
+                    let opacity = (fade_in.min(fade_out) * 255.0) as u8;
+                    if toast.placement != Some((hw, opacity)) {
+                        platform::set_window_opacity(hw, opacity);
+                        toast.placement = Some((hw, opacity));
+                    }
+                }
             });
             let alive = age < life || hovering;
             if let Some(a) = click {
@@ -700,15 +702,28 @@ impl Windows {
                 remove.push(toast.id);
             }
         }
-        let _ = n;
         self.toasts.retain(|t| !remove.contains(&t.id));
-        ctx.request_repaint_after(Duration::from_millis(30));
+        if !remove.is_empty() {
+            ctx.request_repaint();
+        } else {
+            let now = Instant::now();
+            let next_repaint = self.toasts.iter().map(|t| {
+                if now >= t.hovered_until || now.duration_since(t.created) < Duration::from_millis(180) {
+                    Duration::from_millis(30)
+                } else {
+                    t.hovered_until.saturating_duration_since(now).min(Duration::from_millis(250))
+                }
+            }).min();
+            if let Some(delay) = next_repaint {
+                ctx.request_repaint_after(delay);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ text results
 
     fn show_texts(&mut self, ctx: &egui::Context, app: &mut App) {
-        let links = app.cfg.tools.ocr_service_links.clone();
+        let links = &app.cfg.tools.ocr_service_links;
         let mut close = Vec::new();
         for tw in &mut self.texts {
             ctx.show_viewport_immediate(ViewportId::from_hash_of(("text", tw.id)), dialog_builder(&format!("BTShareX - {}", tw.title), 560.0, 420.0), |ctx, _| {
@@ -719,7 +734,7 @@ impl Windows {
                             tasks::copy_text(&tw.text);
                         }
                         if tw.ocr {
-                            for (name, url) in &links {
+                            for (name, url) in links {
                                 if ui.button(name).clicked() {
                                     platform::open_url(&url.replace("{0}", &urlencoding::encode(&tw.text)));
                                 }

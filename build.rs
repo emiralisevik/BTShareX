@@ -56,7 +56,11 @@ fn main() {
     // Delay-load DLLs that are not needed to show the first window (or for a warm start
     // that just forwards arguments to the running instance). Cuts process start time.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for dll in ["d3d11.dll", "dxgi.dll", "winmm.dll", "dwmapi.dll", "ws2_32.dll", "shell32.dll", "shlwapi.dll", "comctl32.dll", "oleaut32.dll", "ole32.dll", "imm32.dll", "uxtheme.dll", "bcrypt.dll"] {
+        for dll in [
+            "d3d11.dll", "dxgi.dll", "winmm.dll", "dwmapi.dll", "ws2_32.dll", "shell32.dll",
+            "shlwapi.dll", "comctl32.dll", "oleaut32.dll", "ole32.dll", "imm32.dll", "uxtheme.dll",
+            "bcrypt.dll", "mfplat.dll", "mfreadwrite.dll", "opengl32.dll", "d3dcompiler_47.dll",
+        ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");

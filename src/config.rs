@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 macro_rules! enum_all {
     ($name:ident { $($v:ident => $label:expr),* $(,)? }) => {
@@ -1093,7 +1094,7 @@ impl Config {
 /// Effective settings for one task: global settings merged with workflow overrides.
 #[derive(Clone)]
 pub struct TaskSettings {
-    pub cfg: Config,
+    pub cfg: Arc<Config>,
     pub after_capture: Vec<AfterCaptureTask>,
     pub after_upload: Vec<AfterUploadTask>,
     pub image_destination: String,
@@ -1101,14 +1102,12 @@ pub struct TaskSettings {
     pub screenshots_folder: PathBuf,
     pub name_pattern: String,
     pub effect_preset: String,
-    pub show_cursor: bool,
-    pub delay_s: f32,
 }
 
 impl TaskSettings {
     pub fn new(cfg: &Config, ov: Option<&TaskOverride>) -> Self {
         let mut ts = TaskSettings {
-            cfg: cfg.clone(),
+            cfg: Arc::new(cfg.clone()),
             after_capture: cfg.after_capture.clone(),
             after_upload: cfg.after_upload.clone(),
             image_destination: cfg.upload.image_destination.clone(),
@@ -1116,8 +1115,6 @@ impl TaskSettings {
             screenshots_folder: cfg.screenshots_root(),
             name_pattern: cfg.naming.pattern.clone(),
             effect_preset: cfg.image.effect_preset.clone(),
-            show_cursor: cfg.capture.show_cursor,
-            delay_s: cfg.capture.delay_s,
         };
         if let Some(o) = ov.filter(|o| o.enabled) {
             ts.after_capture = o.after_capture.clone();
@@ -1136,12 +1133,6 @@ impl TaskSettings {
             }
             if let Some(p) = &o.image_effect_preset {
                 ts.effect_preset = p.clone();
-            }
-            if let Some(c) = o.show_cursor {
-                ts.show_cursor = c;
-            }
-            if let Some(d) = o.capture_delay {
-                ts.delay_s = d;
             }
         }
         ts

@@ -117,7 +117,7 @@ pub fn run(source: PathBuf) {
     };
     let lang = crate::i18n::set_language("auto");
     let vb = egui::ViewportBuilder::default().with_title("BTShareX Setup").with_inner_size([680.0, 520.0]).with_resizable(false).with_maximize_button(false).with_icon(theme::icon_data());
-    let options = eframe::NativeOptions { viewport: vb, renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    let options = eframe::NativeOptions { viewport: vb, renderer: eframe::Renderer::Wgpu, wgpu_options: theme::wgpu_options(), ..Default::default() };
     let mut styled = false;
     let _ = eframe::run_simple_native("BTShareX Setup", options, move |ctx, _| {
         if !styled {

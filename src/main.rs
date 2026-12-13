@@ -29,7 +29,7 @@ mod tools;
 mod tray;
 mod upload;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn main() {
     let boot = Instant::now();
@@ -56,7 +56,7 @@ fn main() {
     let mut first_instance = platform::acquire_single_instance();
     if !first_instance && relaunch {
         for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
             if platform::acquire_single_instance() {
                 first_instance = true;
                 break;
@@ -90,7 +90,7 @@ fn main() {
         .with_drag_and_drop(true);
     if start_hidden {
         // start off-screen and out of the taskbar: no flash when launched to the tray
-        vb = vb.with_position([-12000.0, -12000.0]).with_taskbar(false);
+        vb = vb.with_position([-12000.0, -12000.0]).with_inner_size([600.0, 420.0]).with_taskbar(false);
     } else if let Some(p) = cfg.ui.window_pos {
         vb = vb.with_position(p);
     }
@@ -98,7 +98,8 @@ fn main() {
     // laptops don't wake the discrete GPU. OpenGL is an automatic fallback.
     match forced.as_deref() {
         Some("dx12") => std::env::set_var("WGPU_BACKEND", "dx12"),
-        Some("vulkan") | None if std::env::var_os("WGPU_BACKEND").is_none() => std::env::set_var("WGPU_BACKEND", "vulkan"),
+        Some("vulkan") => std::env::set_var("WGPU_BACKEND", "vulkan"),
+        None if std::env::var_os("WGPU_BACKEND").is_none() => std::env::set_var("WGPU_BACKEND", "vulkan"),
         _ => {}
     }
     if std::env::var_os("WGPU_POWER_PREF").is_none() {
@@ -113,6 +114,7 @@ fn main() {
     };
     // Watchdog: a broken GPU driver can hang device creation forever. If the UI is not up
     // within 6 s, restart on the next renderer (Vulkan -> OpenGL).
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     {
         let next = match (first, forced.as_deref()) {
             (eframe::Renderer::Wgpu, Some("dx12")) => Some("vulkan"),
@@ -121,8 +123,7 @@ fn main() {
         };
         if let Some(next) = next {
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(6));
-                if !app::UI_READY.load(std::sync::atomic::Ordering::Relaxed) {
+                if matches!(ready_rx.recv_timeout(Duration::from_secs(6)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
                     config::log::warn(&format!("UI did not start in time; restarting with --renderer={next}"));
                     if let Ok(exe) = std::env::current_exe() {
                         let mut a: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--renderer=")).collect();
@@ -145,10 +146,12 @@ fn main() {
             stencil_buffer: 0,
             hardware_acceleration: eframe::HardwareAcceleration::Preferred,
             persist_window: false,
+            wgpu_options: app::theme::wgpu_options(),
             ..Default::default()
         };
         let (cfg2, args2) = (cfg.clone(), action_args.clone());
-        match eframe::run_native("BTShareX", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg2, start_hidden, args2, boot))))) {
+        let ready = ready_tx.clone();
+        match eframe::run_native("BTShareX", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg2, start_hidden, args2, boot, ready))))) {
             Ok(()) => return,
             Err(e) => {
                 config::log::error(&format!("Renderer {renderer:?} failed: {e}"));
@@ -156,6 +159,7 @@ fn main() {
             }
         }
     }
+    drop(ready_tx);
     rfd::MessageDialog::new().set_title("BTShareX").set_description(format!("BTShareX could not start its window.
 
 {last_err}")).show();

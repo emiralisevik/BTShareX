@@ -43,12 +43,9 @@ pub enum Filter {
 pub struct PagesState {
     pub search: String,
     filter: Filter,
-    history: Option<Vec<HistoryItem>>,
-    history_loaded_at: Option<Instant>,
-    thumbs: Arc<Mutex<HashMap<String, Option<image::RgbaImage>>>>,
-    pending: std::collections::HashSet<String>,
-    thumb_tex: HashMap<String, egui::TextureHandle>,
-    loader: Option<crossbeam_channel::Sender<String>>,
+    history: Option<(u64, Arc<[Arc<HistoryItem>]>)>,
+    thumbnails: HashMap<String, Thumbnail>,
+    loader: Option<ThumbnailLoader>,
     pub recording_hotkey: Option<u64>,
     donate: Option<(String, Option<crate::stickers::StickerAnim>, Instant)>,
     donate_tex: Option<egui::TextureHandle>,
@@ -57,6 +54,40 @@ pub struct PagesState {
     palette: Option<(String, usize)>,
     new_action: Action,
     lightbox: Option<Lightbox>,
+}
+
+struct Thumbnail {
+    state: ThumbnailState,
+    last_used: Instant,
+}
+
+enum ThumbnailState {
+    Requested,
+    Decoded(image::RgbaImage),
+    Cached(Option<egui::TextureHandle>),
+}
+
+struct ThumbnailLoader {
+    requests: crossbeam_channel::Sender<String>,
+    results: crossbeam_channel::Receiver<(String, Option<image::RgbaImage>)>,
+}
+
+impl ThumbnailLoader {
+    fn start(ctx: &egui::Context) -> Option<Self> {
+        let (requests, jobs) = crossbeam_channel::bounded::<String>(8);
+        let (done, results) = crossbeam_channel::bounded(8);
+        let ctx = ctx.clone();
+        std::thread::Builder::new().name("thumbs".into()).spawn(move || {
+            for path in jobs {
+                let img = crate::codec::load_image(std::path::Path::new(&path)).ok().map(|img| tasks::make_thumb(&img, 160));
+                if done.send((path, img)).is_err() {
+                    break;
+                }
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }).ok()?;
+        Some(Self { requests, results })
+    }
 }
 
 /// Gallery preview: the capture zooms from its row to the middle of the window.
@@ -76,10 +107,7 @@ impl Default for PagesState {
             search: String::new(),
             filter: Filter::All,
             history: None,
-            history_loaded_at: None,
-            thumbs: Arc::new(Mutex::new(HashMap::new())),
-            pending: Default::default(),
-            thumb_tex: HashMap::new(),
+            thumbnails: HashMap::new(),
             loader: None,
             recording_hotkey: None,
             donate: None,
@@ -94,48 +122,66 @@ impl Default for PagesState {
 }
 
 impl PagesState {
-    /// Thumbnails decode on a background thread so scrolling never stutters.
     /// Frees everything that is only needed while the window is visible.
     pub fn release_memory(&mut self) {
-        self.thumb_tex.clear();
-        self.thumbs.lock().clear();
-        self.pending.clear();
+        self.loader = None;
+        self.thumbnails = HashMap::new();
         self.donate = None;
         self.donate_tex = None;
         self.lightbox = None;
         self.history = None;
     }
 
+    fn receive_thumbnails(&mut self) {
+        if let Some(loader) = &self.loader {
+            for (path, image) in loader.results.try_iter() {
+                if let Some(thumb) = self.thumbnails.get_mut(&path) {
+                    thumb.state = image.map_or(ThumbnailState::Cached(None), ThumbnailState::Decoded);
+                }
+            }
+        }
+    }
+
     fn thumb(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
-        if let Some(t) = self.thumb_tex.get(path) {
-            return Some(t.clone());
+        let now = Instant::now();
+        if let Some(thumb) = self.thumbnails.get_mut(path) {
+            thumb.last_used = now;
+            if let ThumbnailState::Decoded(img) = &thumb.state {
+                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                let texture = ctx.load_texture(format!("thumb-{path}"), ci, egui::TextureOptions::LINEAR);
+                thumb.state = ThumbnailState::Cached(Some(texture));
+            }
+            return match &thumb.state {
+                ThumbnailState::Cached(texture) => texture.clone(),
+                _ => None,
+            };
         }
-        if let Some(img) = self.thumbs.lock().remove(path).flatten() {
-            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-            let tex = ctx.load_texture(format!("thumb-{path}"), ci, egui::TextureOptions::LINEAR);
-            self.thumb_tex.insert(path.to_string(), tex.clone());
-            return Some(tex);
+        if self.loader.is_none() {
+            self.loader = ThumbnailLoader::start(ctx);
         }
-        if self.pending.insert(path.to_string()) {
-            let tx = self.loader.get_or_insert_with(|| {
-                let (tx, rx) = crossbeam_channel::unbounded::<String>();
-                let store = self.thumbs.clone();
-                let c = ctx.clone();
-                std::thread::Builder::new()
-                    .name("thumbs".into())
-                    .spawn(move || {
-                        for p in rx {
-                            let img = crate::codec::load_image(std::path::Path::new(&p)).ok().map(|i| tasks::make_thumb(&i, 160));
-                            store.lock().insert(p, img);
-                            c.request_repaint();
-                        }
-                    })
-                    .ok();
-                tx
-            });
-            let _ = tx.send(path.to_string());
+        if self.loader.as_ref()?.requests.try_send(path.to_string()).is_ok() {
+            self.thumbnails.insert(path.to_string(), Thumbnail { state: ThumbnailState::Requested, last_used: now });
         }
         None
+    }
+
+    fn trim_thumbnail_cache(&mut self, visible_rows: usize) {
+        let limit = 96.max(visible_rows);
+        if self.thumbnails.len() <= limit {
+            return;
+        }
+        let mut candidates: Vec<_> = self.thumbnails.iter()
+            .filter(|(_, thumb)| !matches!(thumb.state, ThumbnailState::Requested))
+            .map(|(path, thumb)| (thumb.last_used, path.clone()))
+            .collect();
+        let excess = candidates.len().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, path) in candidates.into_iter().take(excess) {
+            self.thumbnails.remove(&path);
+        }
     }
 }
 
@@ -225,7 +271,7 @@ pub fn main_ui(app: &mut App, ctx: &egui::Context) {
         app.pages_state.last_page = Some(app.page);
         match app.page {
             Page::Welcome => welcome(app, ui),
-            Page::Captures => captures(app, ui, entering),
+            Page::Captures => captures(app, ui),
             Page::Hotkeys => hotkeys(app, ui),
             Page::Settings => super::settings::settings_ui(app, ui),
             Page::Support => support(app, ui, entering),
@@ -398,13 +444,13 @@ fn friendly_time(rfc: &str) -> String {
     }
 }
 
-fn captures(app: &mut App, ui: &mut egui::Ui, entering: bool) {
-    let tk = tokens(ui.ctx());
+fn captures(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
         let mut f = app.pages_state.filter;
         if segmented(ui, &mut f, &[(Filter::All, t("All")), (Filter::Images, t("Images")), (Filter::Videos, t("Videos")), (Filter::Uploads, t("Uploads"))]) {
             app.pages_state.filter = f;
+            app.pages_state.history = None;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, Ic::Folder, t("Open screenshots folder")).clicked() {
@@ -425,31 +471,32 @@ fn captures(app: &mut App, ui: &mut egui::Ui, entering: bool) {
     if !active.is_empty() {
         ui.add_space(4.0);
     }
-    let stale = app.pages_state.history_loaded_at.map(|t| t.elapsed().as_secs() > 3).unwrap_or(true);
-    if entering || app.pages_state.history.is_none() || stale {
-        app.pages_state.history = Some(app.history.list(&app.pages_state.search, false));
-        app.pages_state.history_loaded_at = Some(Instant::now());
+    let revision = app.pages_state.history.as_ref().map(|(revision, _)| *revision);
+    if let Some(history) = app.history.list_if_changed(revision, &app.pages_state.search, |item| item_matches(item, app.pages_state.filter)) {
+        app.pages_state.history = Some(history);
     }
-    let filter = app.pages_state.filter;
-    let items: Vec<HistoryItem> = app.pages_state.history.as_ref().map(|v| v.iter().filter(|i| item_matches(i, filter)).cloned().collect()).unwrap_or_default();
+    let items = app.pages_state.history.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
+    app.pages_state.receive_thumbnails();
     if items.is_empty() && active.is_empty() {
         empty_state(app, ui);
         return;
     }
     let mut remove: Option<u64> = None;
     let row_h = 56.0;
+    let mut visible_rows = 0;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, items.len(), |ui, range| {
+        visible_rows = range.len();
         for it in &items[range] {
             if history_row(app, ui, it, &ctx, row_h) {
                 remove = Some(it.id);
             }
         }
     });
+    app.pages_state.trim_thumbnail_cache(visible_rows);
     if let Some(id) = remove {
         app.history.remove(id);
-        app.pages_state.history = None;
+        ctx.request_repaint();
     }
-    let _ = tk;
 }
 
 fn empty_state(app: &mut App, ui: &mut egui::Ui) {
@@ -1134,6 +1181,8 @@ fn lightbox(app: &mut App, ctx: &egui::Context) {
         if close && lb.closing.is_none() {
             lb.closing = Some(Instant::now());
         }
+        if k < 1.0 || lb.closing.is_some() {
+            ctx.request_repaint();
+        }
     }
-    ctx.request_repaint();
 }
